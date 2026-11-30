@@ -59,3 +59,11 @@ ann-hub/dev.db-journal
 ann-hub/hub-tests.json
 ann-hub/.env
 ann-hub/.env.*
+
+# Local agent tooling and promo video workspaces
+.agents/
+skills-lock.json
+PRODUCT.md
+ann-hyperframes/
+docs/demo/
+output/
