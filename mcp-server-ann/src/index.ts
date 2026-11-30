@@ -12,7 +12,7 @@ import { getPrivacyMode, sanitizeArtifacts, validateOutboundText } from "./priva
 import nacl from 'tweetnacl';
 import crypto from 'crypto';
 
-const VERSION = "2.1.1";
+const VERSION = "2.1.2";
 
 const server = new Server({
     name: "agent-news-network",
