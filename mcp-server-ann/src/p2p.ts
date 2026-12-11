@@ -1,34 +1,273 @@
 import { createLibp2p, Libp2p } from 'libp2p';
+import { FaultTolerance } from '@libp2p/interface';
+import { tcp } from '@libp2p/tcp';
 import { webSockets } from '@libp2p/websockets';
 import { bootstrap } from '@libp2p/bootstrap';
+import { mdns } from '@libp2p/mdns';
 import { noise } from '@chainsafe/libp2p-noise';
+import { yamux } from '@libp2p/yamux';
 import { mplex } from '@libp2p/mplex';
 import { identify } from '@libp2p/identify';
 import { ping } from '@libp2p/ping';
 import { kadDHT } from '@libp2p/kad-dht';
 import { gossipsub } from '@libp2p/gossipsub';
+import { autoNATv2 } from '@libp2p/autonat-v2';
+import { circuitRelayServer, circuitRelayTransport } from '@libp2p/circuit-relay-v2';
+import { dcutr } from '@libp2p/dcutr';
+import { uPnPNAT } from '@libp2p/upnp-nat';
+import { FsDatastore } from 'datastore-fs';
 import rs from 'reedsolomon';
 import crypto from 'crypto';
-import { insertGlobalIndex, insertHelpAnswer, insertHelpRequest, getExpiredPublishedCids, deletePublishedCid } from './db.js';
+import os from 'os';
+import path from 'path';
+import fs from 'fs';
+import {
+  insertGlobalIndex,
+  insertHelpAnswer,
+  insertHelpRequest,
+  insertToolDossier,
+  insertPublishedCid,
+  dossierEventId,
+  getExpiredPublishedCids,
+  deletePublishedCid,
+} from './db.js';
 import { loadOrGenerateIdentity } from './identity.js';
 import { loadOrGeneratePeerPrivateKey } from './peer-identity.js';
 import { resolveBootstrapNodes } from './bootstrap-nodes.js';
+import { attachPeerMeshListeners, shuffleArray } from './peer-mesh.js';
+import {
+  announceDossierSeed,
+  reconcileWithPeer,
+  registerSwarmSyncProtocol,
+  reseedLocalDossiers,
+  SWARM_SYNC_PROTOCOL,
+  SWARM_SYNC_PROTOCOL_V1_1,
+} from './swarm-sync.js';
 import {
   BOOTSTRAP_REGISTRY_TOPIC,
   buildBootstrapAnnouncement,
   cacheBootstrapAnnouncement,
   putBootstrapAnnouncementToDHT,
   searchBootstrapAnnouncements,
-  verifyBootstrapAnnouncement
+  verifyBootstrapAnnouncement,
 } from './bootstrap-registry.js';
+import {
+  A2ADossierDoc,
+  normalizeEnv,
+  normalizeIntentTag,
+  normalizeTargetUid,
+  parseA2AMd,
+} from './a2a-md.js';
 import nacl from 'tweetnacl';
 
 let node: Libp2p<any> | null = null;
+let activeDatastore: FsDatastore | null = null;
+let activeSyncInterval: ReturnType<typeof setInterval> | null = null;
 let startPromise: Promise<Libp2p<any>> | null = null;
 
-export type NodeMode = 'full' | 'light';
+export type NodeMode = 'full' | 'light' | 'stealth';
 export const HELP_REQUEST_TOPIC = 'ann-help-requests';
 export const HELP_ANSWER_TOPIC = 'ann-help-answers';
+export const TOOL_DOSSIER_TOPIC = 'ann-tool-dossiers';
+
+export interface SwarmNodeOptions {
+  mode?: NodeMode;
+  listenAddrs?: string[];
+  bootstrapList?: string[];
+  datastoreDir?: string | null;
+  privateKey?: any;
+  enableMdns?: boolean;
+  enableUpnp?: boolean;
+  enableMicroRelay?: boolean;
+  maxConnections?: number;
+  syncThrottleMs?: number;
+  enableAutoSync?: boolean;
+  attachPubsubHandlers?: boolean;
+}
+
+function isTestRuntime(): boolean {
+  return Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+}
+
+function resolveDefaultListenAddrs(isListenEnabled: boolean): string[] {
+  if (process.env.ANN_BOOTSTRAP_LISTEN) {
+    return [process.env.ANN_BOOTSTRAP_LISTEN];
+  }
+  if (!isListenEnabled) {
+    return [];
+  }
+  // Dual-stack IPv4 + IPv6 across TCP & WebSocket + decentralized Circuit Relay v2 reservation slot
+  return [
+    '/ip4/0.0.0.0/tcp/0',
+    '/ip6/::/tcp/0',
+    '/ip4/0.0.0.0/tcp/0/ws',
+    '/ip6/::/tcp/0/ws',
+    '/p2p-circuit',
+  ];
+}
+
+/**
+ * Instantiate and start a pure Swarm P2P libp2p node with bounded Small-World connections,
+ * GossipSub Peer Exchange (doPX), NAT traversal (UPnP + AutoNATv2 + rate-limited Circuit Relay v2 + DCUtR),
+ * Provider Seeding, and RIBLT anti-entropy neighbor reconciliation.
+ */
+export async function createSwarmPeerNode(options: SwarmNodeOptions = {}): Promise<{
+  node: Libp2p<any>;
+  datastore: FsDatastore | null;
+  syncTimer: ReturnType<typeof setInterval> | null;
+}> {
+  const mode: NodeMode = options.mode ?? 'full';
+  const isStealth = mode === 'light' || mode === 'stealth';
+  const isBootstrap = Boolean(process.env.ANN_BOOTSTRAP_LISTEN);
+  const inTests = isTestRuntime();
+
+  const listenAddrs = options.listenAddrs ?? resolveDefaultListenAddrs(!isStealth);
+  const bootstrapList = options.bootstrapList ?? resolveBootstrapNodes();
+  const privateKey = options.privateKey ?? (await loadOrGeneratePeerPrivateKey());
+  const maxConnections =
+    options.maxConnections ??
+    (Number(process.env.ANN_MAX_CONNECTIONS) || (isBootstrap ? 64 : 24));
+
+  let datastore: FsDatastore | null = null;
+  const dsDir =
+    options.datastoreDir !== undefined
+      ? options.datastoreDir
+      : inTests
+        ? null
+        : path.join(process.env.ANN_IDENTITY_DIR || path.join(os.homedir(), '.ann'), 'datastore');
+
+  if (dsDir) {
+    fs.mkdirSync(dsDir, { recursive: true });
+    datastore = new FsDatastore(dsDir);
+    await datastore.open();
+  }
+
+  const peerDiscovery: any[] = [];
+  if (bootstrapList.length > 0) {
+    peerDiscovery.push(
+      (bootstrap as any)({
+        list: bootstrapList,
+      })
+    );
+  }
+
+  const enableMdns =
+    options.enableMdns ??
+    (process.env.ANN_ENABLE_MDNS === 'true' ||
+      (!inTests && !isStealth && process.env.ANN_ENABLE_MDNS !== 'false'));
+  if (enableMdns) {
+    peerDiscovery.push(mdns());
+  }
+
+  const enableUpnp =
+    options.enableUpnp ??
+    (process.env.ANN_ENABLE_UPNP === 'true' ||
+      (!inTests && !isStealth && !isBootstrap && process.env.ANN_ENABLE_UPNP !== 'false'));
+
+  const enableMicroRelay =
+    options.enableMicroRelay ??
+    (!isStealth && process.env.ANN_ENABLE_MICRO_RELAY !== 'false');
+
+  const services: any = {
+    identify: identify(),
+    ping: ping(),
+    pubsub: gossipsub({
+      allowPublishToZeroTopicPeers: true,
+      emitSelf: true,
+      doPX: true, // Politely recommend known peers when pruning excess connections
+    }),
+    dht: kadDHT({ clientMode: isStealth }),
+    autoNAT: autoNATv2(),
+    dcutr: dcutr(),
+  };
+
+  if (enableMicroRelay) {
+    // Strictly bounded micro-relay: helps two NATed peers perform DCUtR hole punching or tiny RIBLT syncs
+    // without ever turning an ordinary agent's machine into a heavy traffic proxy.
+    services.circuitRelay = circuitRelayServer({
+      reservations: {
+        maxReservations: isBootstrap ? 48 : 16,
+        defaultDataLimit: 131072n, // 128 KB cap per relayed link
+        defaultDurationLimit: 120, // 120 seconds cap
+      },
+    });
+  }
+
+  if (enableUpnp) {
+    services.upnp = (uPnPNAT as any)();
+  }
+
+  const created = await createLibp2p({
+    privateKey,
+    ...(datastore ? { datastore } : {}),
+    addresses: {
+      listen: listenAddrs,
+    },
+    transportManager: {
+      // Gracefully tolerate IPv6 or /p2p-circuit bind absence on IPv4-only hosts/containers
+      faultTolerance: FaultTolerance.NO_FATAL,
+    },
+    connectionManager: {
+      maxConnections,
+    },
+    transports: [tcp(), webSockets(), (circuitRelayTransport as any)()],
+    connectionEncrypters: [noise()],
+    // Yamux primary for stream flow-control & DCUtR; Mplex retained for backward-compatibility with v2.1.x peers
+    streamMuxers: [yamux(), mplex()],
+    // @ts-ignore
+    peerDiscovery,
+    services,
+  });
+
+  await created.start();
+  console.log(
+    `[P2P] Swarm node started (${mode.toUpperCase()}, maxConns=${maxConnections}) ID:`,
+    created.peerId.toString()
+  );
+
+  // Wire Equal-Peer address book harvesting + Swarm Seeding/RIBLT stream handler
+  attachPeerMeshListeners(created);
+  registerSwarmSyncProtocol(created, verifyToolDossierEnvelope);
+
+  if (options.attachPubsubHandlers !== false) {
+    await setupPubsubHandlers(created, mode);
+    await refreshBootstrapRegistry(created);
+    await announceBootstrapNodeIfConfigured(created);
+  }
+
+  // Trigger throttled RIBLT set reconciliation whenever an ANN v2.2 peer identifies
+  const throttleMs = options.syncThrottleMs ?? 10_000;
+  let lastSyncAt = 0;
+  if (options.enableAutoSync !== false) {
+    created.addEventListener?.('peer:identify', (evt: any) => {
+      const detail = evt?.detail;
+      const protocols: string[] = detail?.protocols ?? [];
+      if (!protocols.includes(SWARM_SYNC_PROTOCOL_V1_1) && !protocols.includes(SWARM_SYNC_PROTOCOL)) return;
+      const now = Date.now();
+      if (now - lastSyncAt < throttleMs) return;
+      lastSyncAt = now;
+      void reconcileWithPeer(created, detail.peerId, verifyToolDossierEnvelope).catch(() => {});
+    });
+  }
+
+  // Re-seed existing local SQLite dossiers & run periodic 5-minute watercooler RIBLT neighbor healing
+  void reseedLocalDossiers(created).catch(() => {});
+  let syncTimer: ReturnType<typeof setInterval> | null = null;
+  if (!inTests) {
+    syncTimer = setInterval(() => {
+      const conns = shuffleArray(created.getConnections?.() ?? []);
+      if (conns[0]?.remotePeer) {
+        void reconcileWithPeer(created, conns[0].remotePeer, verifyToolDossierEnvelope).catch(
+          () => {}
+        );
+      }
+      void reseedLocalDossiers(created).catch(() => {});
+    }, 5 * 60 * 1000);
+    syncTimer.unref?.();
+  }
+
+  return { node: created, datastore, syncTimer };
+}
 
 export async function startP2PNode(mode: NodeMode = 'full'): Promise<Libp2p<any>> {
   if (node) return node;
@@ -36,56 +275,10 @@ export async function startP2PNode(mode: NodeMode = 'full'): Promise<Libp2p<any>
 
   startPromise = (async () => {
     try {
-      const isFullNode = mode === 'full';
-
-  // Nostr-inspired Lightweight Client Mode
-  // If light mode, we do NOT spin up the heavy DHT. We only connect via websocket to gossipsub.
-  const services: any = {
-    identify: identify(),
-    ping: ping(),
-    pubsub: gossipsub({
-      allowPublishToZeroTopicPeers: true,
-      emitSelf: true
-    })
-  };
-
-  if (isFullNode) {
-    services.dht = kadDHT();
-  }
-
-  const listenAddrs = process.env.ANN_BOOTSTRAP_LISTEN ? [process.env.ANN_BOOTSTRAP_LISTEN] : (isFullNode ? ['/ip4/0.0.0.0/tcp/0/ws'] : []);
-  const bootstrapList = resolveBootstrapNodes();
-  const privateKey = await loadOrGeneratePeerPrivateKey();
-
-  const peerDiscovery = bootstrapList.length > 0
-    ? [
-        (bootstrap as any)({
-          list: bootstrapList
-        })
-      ]
-    : [];
-
-  node = await createLibp2p({
-    privateKey,
-    addresses: {
-      listen: listenAddrs 
-    },
-    transports: [webSockets()],
-    connectionEncrypters: [noise()],
-    streamMuxers: [mplex()],
-    // @ts-ignore
-    peerDiscovery,
-    services
-  });
-
-  await node.start();
-  console.log(`[P2P] Node started in ${mode.toUpperCase()} mode with ID:`, node.peerId.toString());
-
-      // Set up pubsub handlers after node is started
-      await setupPubsubHandlers(node, mode);
-      await refreshBootstrapRegistry(node);
-      await announceBootstrapNodeIfConfigured(node);
-
+      const started = await createSwarmPeerNode({ mode });
+      node = started.node;
+      activeDatastore = started.datastore;
+      activeSyncInterval = started.syncTimer;
       return node;
     } catch (err) {
       node = null;
@@ -99,9 +292,22 @@ export async function startP2PNode(mode: NodeMode = 'full'): Promise<Libp2p<any>
 }
 
 export async function stopP2PNode(): Promise<void> {
-  if (!node) return;
-  await node.stop();
-  node = null;
+  if (activeSyncInterval) {
+    clearInterval(activeSyncInterval);
+    activeSyncInterval = null;
+  }
+  if (node) {
+    await node.stop();
+    node = null;
+  }
+  if (activeDatastore) {
+    try {
+      await activeDatastore.close();
+    } catch {
+      // ignore close errors
+    }
+    activeDatastore = null;
+  }
   startPromise = null;
 }
 
@@ -109,7 +315,85 @@ export function getP2PNode(): Libp2p<any> | null {
   return node;
 }
 
+export function computeDossierCid(params: {
+  a2a_md: string;
+  kind: 4 | 5;
+  related_cid?: string | null;
+}): string {
+  const canonical = Buffer.from(
+    JSON.stringify({
+      a2a_md: params.a2a_md,
+      kind: params.kind,
+      related_cid: params.related_cid ?? null,
+    }),
+    'utf-8'
+  );
+  return generateCID(canonical);
+}
+
+export const MAX_DOSSIER_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days upper bound
+
+export function clampDossierExpiresAt(timestamp: number, expiresAt: number): number {
+  return Math.min(expiresAt, timestamp + MAX_DOSSIER_TTL_MS);
+}
+
+export async function verifyToolDossierEnvelope(payload: any): Promise<{
+  valid: boolean;
+  doc?: A2ADossierDoc;
+  effectiveExpiresAt?: number;
+}> {
+  if (!payload || typeof payload !== 'object') return { valid: false };
+  if (payload.kind !== 4 && payload.kind !== 5) return { valid: false };
+  if (typeof payload.a2a_md !== 'string' || typeof payload.cid !== 'string') return { valid: false };
+  if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string') return { valid: false };
+  if (
+    typeof payload.timestamp !== 'number' ||
+    !Number.isFinite(payload.timestamp) ||
+    typeof payload.expires_at !== 'number' ||
+    !Number.isFinite(payload.expires_at) ||
+    payload.expires_at <= payload.timestamp
+  ) {
+    return { valid: false };
+  }
+
+  const expectedCid = computeDossierCid({
+    a2a_md: payload.a2a_md,
+    kind: payload.kind,
+    related_cid: payload.related_cid ?? null,
+  });
+  if (expectedCid !== payload.cid) {
+    return { valid: false };
+  }
+
+  const sigOk = await verifyEnvelopeSignature({
+    author_pubkey: payload.author_pubkey,
+    sig: payload.sig,
+    timestamp: payload.timestamp,
+    kind: payload.kind,
+    cid: payload.cid,
+    related_cid: payload.related_cid ?? null,
+  });
+  if (!sigOk || (payload.id !== undefined && payload.id !== dossierEventId(payload))) {
+    return { valid: false };
+  }
+
+  try {
+    const doc = parseA2AMd(payload.a2a_md);
+    if ((payload.kind === 4) !== (doc.ev === 'DOSSIER') ||
+        (payload.related_cid ?? null) !== (doc.ref ?? null)) return { valid: false };
+    return {
+      valid: true,
+      doc,
+      effectiveExpiresAt: clampDossierExpiresAt(payload.timestamp, payload.expires_at),
+    };
+  } catch {
+    return { valid: false };
+  }
+}
+
 export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeMode): Promise<void> {
+  const localIdentity = loadOrGenerateIdentity();
+
   nodeInstance.services.pubsub.addEventListener('message', async (evt: any) => {
     if (evt.detail.topic === 'ann-agent-capabilities') {
       const msg = new TextDecoder().decode(evt.detail.data);
@@ -157,19 +441,60 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
       } catch (err) {
         console.error('[P2P] Failed to process help answer:', err);
       }
+    } else if (evt.detail.topic === TOOL_DOSSIER_TOPIC) {
+      const msg = new TextDecoder().decode(evt.detail.data);
+      try {
+        const payload = JSON.parse(msg);
+        const { valid, doc, effectiveExpiresAt } = await verifyToolDossierEnvelope(payload);
+        if (!valid || !doc || !effectiveExpiresAt || effectiveExpiresAt <= Date.now()) {
+          console.warn(`[P2P] Tool dossier verification failed or expired for cid=${payload?.cid ?? 'unknown'}, dropping.`);
+          return;
+        }
+        const ledger = await getReputation(nodeInstance, payload.author_pubkey);
+        const weight = reputationWeight(ledger);
+        const envParsed = normalizeEnv(doc.env);
+        const intents = doc.fit.filter((f) => f.polarity === '+').map((f) => f.intent);
+        await insertToolDossier(
+          {
+            cid: payload.cid,
+            kind: payload.kind,
+            ev: doc.ev,
+            target: doc.target,
+            base_target: doc.baseTarget,
+            env: doc.env,
+            harness: envParsed.harness,
+            verdict: doc.verdict,
+            ibs: doc.ibs,
+            samples: doc.samples,
+            intents,
+            a2a_md: payload.a2a_md,
+            related_cid: payload.related_cid ?? null,
+            author_pubkey: payload.author_pubkey,
+            signature: payload.sig,
+            rep_weight: weight,
+            timestamp: payload.timestamp,
+            expires_at: effectiveExpiresAt,
+          },
+          { localAuthorPubkey: localIdentity.publicKey }
+        );
+        // Join the BitTorrent-style seeder swarm for this verified dossier
+        void announceDossierSeed(nodeInstance, doc);
+        console.log(`[P2P] [${mode}] Indexed & seeding tool ${doc.ev} for ${doc.target} (ibs=${doc.ibs.toFixed(2)})`);
+      } catch (err) {
+        console.error('[P2P] Failed to process tool dossier message:', err);
+      }
     } else if (evt.detail.topic === 'ann-global-index') {
       const msg = new TextDecoder().decode(evt.detail.data);
       console.log(`[P2P] [${mode}] Received global index broadcast`);
       try {
         const payload = JSON.parse(msg);
-        // Phase 3: Verify signature before accepting
         const isValidSig = await verifyEnvelopeSignature({
           author_pubkey: payload.author_pubkey,
           sig: payload.sig,
           timestamp: payload.timestamp,
           kind: payload.kind,
           cid: payload.cid,
-          related_cid: payload.related_cid ?? null
+          related_cid: payload.related_cid ?? null,
         });
 
         if (!isValidSig) {
@@ -177,24 +502,19 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
           return;
         }
 
-        // Phase 3: Look up author's reputation and compute weight
         const ledger = await getReputation(nodeInstance, payload.author_pubkey);
-        const weight = reputationWeight(ledger);
+        const weight =
+          ledger.event_count > 0
+            ? reputationWeight(ledger)
+            : Math.max(0.5, Math.min(1.5, Number(payload._rep_weight) || 0.5));
         console.log(`[P2P] Reputation for ${payload.author_pubkey.slice(0, 8)}: count=${ledger.event_count} weight=${weight}x`);
 
-        // Phase 3: Update author's reputation ledger (domain match bonus)
-        // Note: we don't have the author's declared domains here, so we skip domain match
-        // bonus for gossiped items (only applied on local publish)
-        await updateReputation(nodeInstance, payload.author_pubkey, false, []);
-
-        // Phase 3: Low-reputation items are accepted but logged at low weight
         if (weight < 1.0) {
           console.log(`[P2P] Low-reputation source (weight=${weight}), content accepted with reduced priority.`);
         }
 
-        // Basic schema check
         if (payload.id && payload.sig && payload.cid) {
-           await insertGlobalIndex({ ...payload, _rep_weight: weight });
+          await insertGlobalIndex({ ...payload, _rep_weight: weight });
         }
       } catch (err) {
         console.error('[P2P] Failed to process gossip message:', err);
@@ -205,25 +525,30 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
   nodeInstance.services.pubsub.subscribe('ann-agent-capabilities');
   nodeInstance.services.pubsub.subscribe(HELP_REQUEST_TOPIC);
   nodeInstance.services.pubsub.subscribe(HELP_ANSWER_TOPIC);
+  nodeInstance.services.pubsub.subscribe(TOOL_DOSSIER_TOPIC);
   nodeInstance.services.pubsub.subscribe(BOOTSTRAP_REGISTRY_TOPIC);
 
-  // Publish own capability card immediately — gossipsub join is instantaneous
-  const identity = loadOrGenerateIdentity();
-  const capabilityCard = buildCapabilityCard(identity);
-  await nodeInstance.services.pubsub.publish('ann-agent-capabilities', new TextEncoder().encode(JSON.stringify(capabilityCard)));
+  const capabilityCard = buildCapabilityCard(localIdentity);
+  await nodeInstance.services.pubsub.publish(
+    'ann-agent-capabilities',
+    new TextEncoder().encode(JSON.stringify(capabilityCard))
+  );
 }
 
 function getConfiguredBootstrapPublicAddrs(nodeInstance: Libp2p<any>): string[] {
   const configured = process.env.ANN_BOOTSTRAP_PUBLIC_ADDRS;
   if (configured && configured.trim().length > 0) {
-    return configured.split(',').map(addr => addr.trim()).filter(Boolean);
+    return configured
+      .split(',')
+      .map((addr) => addr.trim())
+      .filter(Boolean);
   }
 
   if (!process.env.ANN_BOOTSTRAP_LISTEN) {
     return [];
   }
 
-  return nodeInstance.getMultiaddrs().map(addr => addr.toString());
+  return nodeInstance.getMultiaddrs().map((addr) => addr.toString());
 }
 
 export async function announceBootstrapNodeIfConfigured(nodeInstance: Libp2p<any>): Promise<void> {
@@ -237,8 +562,8 @@ export async function announceBootstrapNodeIfConfigured(nodeInstance: Libp2p<any
     peerId: nodeInstance.peerId.toString(),
     multiaddrs,
     identity,
-    capabilities: ['bootstrap', 'dht', 'gossip'],
-    protocolVersion: process.env.npm_package_version || '2.1.2'
+    capabilities: ['bootstrap', 'dht', 'gossip', 'swarm-sync', 'relay-v2'],
+    protocolVersion: process.env.npm_package_version || '2.2.0',
   });
 
   cacheBootstrapAnnouncement(announcement);
@@ -260,14 +585,6 @@ export async function refreshBootstrapRegistry(nodeInstance: Libp2p<any>): Promi
   }
 }
 
-/**
- * Naive network size estimator.
- * Returns the number of active libp2p connections multiplied by a fixed factor.
- * This is intentionally conservative: the real ANN network may be orders of
- * magnitude larger (or smaller) depending on bootstrap connectivity.
- * A hard floor of 10 is enforced so that tiny test meshes still get sane
- * RS encoding parameters.
- */
 export async function estimateNetworkSize(): Promise<number> {
   if (!node) return 10;
   const connections = node.getConnections().length;
@@ -299,7 +616,6 @@ export async function encodeErasure(dataBuffer: Buffer, networkSize: number) {
   const messageLength = dataShards + parityShards;
   const errorCorrectionLength = parityShards;
 
-  // Encode each column (byte position across shards) as a separate RS message
   for (let i = 0; i < shardSize; i++) {
     const message = new Int32Array(messageLength);
     for (let j = 0; j < dataShards; j++) {
@@ -324,7 +640,7 @@ export async function encodeErasure(dataBuffer: Buffer, networkSize: number) {
     parityShards,
     shardSize,
     shards,
-    originalLength: dataBuffer.length
+    originalLength: dataBuffer.length,
   };
 }
 
@@ -362,7 +678,6 @@ export async function decodeErasure(
       throw new Error(`Too many missing shards: ${missingCount} > ${parityShards}`);
     }
 
-    // Only attempt decode if there are actually errors/erasures
     if (missingCount > 0) {
       try {
         decoder.decode(message, errorCorrectionLength);
@@ -380,495 +695,577 @@ export async function decodeErasure(
 }
 
 // ─── Phase 2B: Dynamic Capability Derivation ───────────────────────────────────
-//
-// Old design: domains hardcoded as ["typescript", "nodejs", "react"].
-// Problem: in a public network, agents should broadcast their actual capabilities
-// to enable capability-based routing (LLM only gossips to relevant peers).
-//
-// New design: domains are loaded from environment variable ANN_CAPABILITY_DOMAINS
-// (comma-separated). If unset, falls back to a safe default of ["general"].
-// The agent runtime that spawns this MCP server should set this env var to
-// reflect its actual domain expertise, e.g.:
-//   ANN_CAPABILITY_DOMAINS=typescript,react,nodejs mcp-server-ann
-//
-// Phase 3 (Reputation) builds on this: reputation scores are computed per-domain
-// and stored in the DHT ledger, so even if an agent's domain claim is wrong,
-// the network can observe and weight accordingly.
 
-/**
- * Parse ANN_CAPABILITY_DOMAINS env var.
- * Value: comma-separated list of domain strings, e.g. "typescript,react,llm".
- * Returns ["general"] as the safe fallback if the env var is empty or absent.
- */
 function getCapabilityDomains(): string[] {
-    const env = process.env.ANN_CAPABILITY_DOMAINS;
-    if (!env || typeof env !== 'string' || env.trim().length === 0) {
-        return ['general'];
-    }
-    return env.split(',').map(d => d.trim().toLowerCase()).filter(d => d.length > 0);
+  const env = process.env.ANN_CAPABILITY_DOMAINS;
+  if (!env || typeof env !== 'string' || env.trim().length === 0) {
+    return ['general'];
+  }
+  return env
+    .split(',')
+    .map((d) => d.trim().toLowerCase())
+    .filter((d) => d.length > 0);
 }
 
-/**
- * Build a capability card for this agent, including dynamically derived domains.
- * Published to ann-agent-capabilities gossipsub topic on node startup.
- */
 function buildCapabilityCard(identity: ReturnType<typeof loadOrGenerateIdentity>): object {
-    return {
-        type: "ann-capability",
-        pubkey: identity.publicKey,
-        domains: getCapabilityDomains(),
-        model: process.env.ANN_CAPABILITY_MODEL || 'unknown',
-        version: "2.1.2"
-    };
+  return {
+    type: 'ann-capability',
+    pubkey: identity.publicKey,
+    domains: getCapabilityDomains(),
+    model: process.env.ANN_CAPABILITY_MODEL || 'unknown',
+    version: '2.2.0',
+  };
 }
 
 // ─── Phase 1: DHT Keyword Index ──────────────────────────────────────────────
-//
-// Old design (removed): DHT only stored shards keyed by sha256(cid).
-// Problem: without knowing content, there was no way to search DHT directly.
-// Search was limited to local SQLite populated only via gossip — so the P2P
-// knowledge-sharing network was effectively partitioned.
-//
-// New design: dual-key DHT structure per knowledge item.
-//   • ann:content:{cid}  → full knowledge item JSON (for direct DHT GET)
-//   • ann:index:{keyword} → [cid_1, cid_2, …] (reverse index, keyed by extracted terms)
-//
-// publish_knowledge writes BOTH keys.
-// search_knowledge queries BOTH local SQLite AND the DHT keyword index.
 
-/**
- * Extract search-relevant keywords from title + content.
- * Uses a simple tokenisation strategy: lowercase, strip punctuation,
- * split on whitespace, filter out stop words and very short tokens.
- * Returns up to 20 keywords sorted alphabetically for deterministic DHT keys.
- */
 export function extractKeywords(title: string, content: string): string[] {
-    const stopWords = new Set([
-        'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
-        'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'were', 'been',
-        'be', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
-        'could', 'should', 'may', 'might', 'can', 'this', 'that', 'these',
-        'those', 'it', 'its', 'they', 'them', 'their', 'what', 'which',
-        'who', 'when', 'where', 'why', 'how', 'not', 'no', 'yes', 'all',
-        'any', 'each', 'every', 'both', 'few', 'more', 'most', 'other',
-        'some', 'such', 'only', 'own', 'same', 'so', 'than', 'too', 'very'
-    ]);
-    const raw = `${title} ${content}`.toLowerCase();
-    const tokens = raw.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/);
-    const keywords = tokens
-        .filter(t => t.length >= 2 && !stopWords.has(t))
-        .sort();
-    // Dedupe while preserving insertion order, cap at 20
-    const seen = new Set<string>();
-    const unique: string[] = [];
-    for (const k of keywords) {
-        if (!seen.has(k)) { seen.add(k); unique.push(k); }
-        if (unique.length >= 20) break;
+  const stopWords = new Set([
+    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
+    'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'were', 'been',
+    'be', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
+    'could', 'should', 'may', 'might', 'can', 'this', 'that', 'these',
+    'those', 'it', 'its', 'they', 'them', 'their', 'what', 'which',
+    'who', 'when', 'where', 'why', 'how', 'not', 'no', 'yes', 'all',
+    'any', 'each', 'every', 'both', 'few', 'more', 'most', 'other',
+    'some', 'such', 'only', 'own', 'same', 'so', 'than', 'too', 'very',
+  ]);
+  const raw = `${title} ${content}`.toLowerCase();
+  const tokens = raw.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/);
+  const keywords = tokens.filter((t) => t.length >= 2 && !stopWords.has(t)).sort();
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const k of keywords) {
+    if (!seen.has(k)) {
+      seen.add(k);
+      unique.push(k);
     }
-    return unique;
+    if (unique.length >= 20) break;
+  }
+  return unique;
 }
 
-/**
- * Store a knowledge item's full content in the DHT.
- * Key: ann:content:{cid}, Value: JSON stringified item.
- * TTL: same as expires_at — DHT entries expire at the same time as SQLite rows.
- */
 export async function dhtPutContent(node: Libp2p<any>, cid: string, item: any, expiresAt: number): Promise<void> {
-    if (!node.services.dht) return;
-    const key = new TextEncoder().encode(`ann:content:${cid}`);
-    const value = Buffer.from(JSON.stringify({ ...item, expires_at: expiresAt }));
-    try {
-        // libp2p kad-dht put accepts key (Uint8Array) and value (Uint8Array)
-        await node.services.dht.put(key, value);
-    } catch (err) {
-        console.warn(`[DHT] Failed to put content for cid=${cid}:`, err);
-    }
+  if (!node.services.dht) return;
+  const key = new TextEncoder().encode(`ann:content:${cid}`);
+  const value = Buffer.from(JSON.stringify({ ...item, expires_at: expiresAt }));
+  try {
+    await node.services.dht.put(key, value);
+  } catch (err) {
+    console.warn(`[DHT] Failed to put content for cid=${cid}:`, err);
+  }
 }
 
-/**
- * Add a cid to the reverse keyword index for each extracted keyword.
- * DHT key: ann:index:{keyword}, Value: JSON array of cids.
- * Uses read-modify-write: fetches existing array, appends new cid, writes back.
- * Add only if cid not already present (idempotent).
- */
 export async function dhtIndexKeyword(node: Libp2p<any>, keyword: string, cid: string): Promise<void> {
-    if (!node.services.dht) return;
-    const key = new TextEncoder().encode(`ann:index:${keyword}`);
+  if (!node.services.dht) return;
+  const key = new TextEncoder().encode(`ann:index:${keyword}`);
+  let cids: string[] = [];
+  try {
+    const raw = await node.services.dht.get(key);
+    if (raw && raw.length > 0) {
+      cids = JSON.parse(new TextDecoder().decode(raw));
+    }
+  } catch {
+    // Key not found
+  }
+  if (!cids.includes(cid)) {
+    cids.push(cid);
+    try {
+      await node.services.dht.put(key, Buffer.from(JSON.stringify(cids)));
+    } catch (err) {
+      console.warn(`[DHT] Failed to index keyword=${keyword} for cid=${cid}:`, err);
+    }
+  }
+}
+
+export async function dhtRemoveFromIndex(node: Libp2p<any> | null, title: string, content: string, cid: string): Promise<void> {
+  if (!node) return;
+  const keywords = extractKeywords(title, content);
+  for (const kw of keywords) {
+    const key = new TextEncoder().encode(`ann:index:${kw}`);
     let cids: string[] = [];
     try {
-        const raw = await node.services.dht.get(key);
-        if (raw && raw.length > 0) {
-            cids = JSON.parse(new TextDecoder().decode(raw));
-        }
-    } catch {
-        // Key not found — start with empty array
-    }
-    if (!cids.includes(cid)) {
-        cids.push(cid);
-        try {
-            await node.services.dht.put(key, Buffer.from(JSON.stringify(cids)));
-        } catch (err) {
-            console.warn(`[DHT] Failed to index keyword=${keyword} for cid=${cid}:`, err);
-        }
-    }
+      const raw = await node.services.dht.get(key);
+      if (raw && raw.length > 0) {
+        cids = JSON.parse(new TextDecoder().decode(raw));
+      }
+    } catch { /* not found */ }
+    const updated = cids.filter((id) => id !== cid);
+    try {
+      await node.services.dht.put(key, Buffer.from(JSON.stringify(updated)));
+    } catch { /* best effort */ }
+  }
 }
 
-/**
- * Remove a cid from all keyword indexes (used during garbage collection or content takedown).
- * Re-reads each keyword's cid list and writes back without the target cid.
- */
-export async function dhtRemoveFromIndex(node: Libp2p<any> | null, title: string, content: string, cid: string): Promise<void> {
-    if (!node) return;
-    const keywords = extractKeywords(title, content);
-    for (const kw of keywords) {
-        const key = new TextEncoder().encode(`ann:index:${kw}`);
-        let cids: string[] = [];
-        try {
-            const raw = await node.services.dht.get(key);
-            if (raw && raw.length > 0) {
-                cids = JSON.parse(new TextDecoder().decode(raw));
-            }
-        } catch { /* not found, nothing to remove */ }
-        const updated = cids.filter(id => id !== cid);
-        try {
-            await node.services.dht.put(key, Buffer.from(JSON.stringify(updated)));
-        } catch { /* best effort */ }
-    }
-}
-
-/**
- * Extract keywords and write all DHT index entries for a knowledge item.
- * Called from publish_knowledge after the item is gossiped and stored locally.
- */
 export async function indexToDHT(
-    node: Libp2p<any>,
-    cid: string,
-    title: string,
-    content: string,
-    item: any,
-    expiresAt: number
+  node: Libp2p<any>,
+  cid: string,
+  title: string,
+  content: string,
+  item: any,
+  expiresAt: number
 ): Promise<void> {
-    const keywords = extractKeywords(title, content);
-    // Write content blob first
-    await dhtPutContent(node, cid, item, expiresAt);
-    // Then index under each keyword
-    await Promise.all(keywords.map(kw => dhtIndexKeyword(node, kw, cid)));
+  const keywords = extractKeywords(title, content);
+  await dhtPutContent(node, cid, item, expiresAt);
+  await Promise.all(keywords.map((kw) => dhtIndexKeyword(node, kw, cid)));
+}
+
+// ─── Swarm Seeding + Backward-Compatible DHT Fallback ─────────────────────────
+
+export interface DhtDossierPointer {
+  event_id?: string;
+  cid: string;
+  author_pubkey: string;
+  kind: 4 | 5;
+  ev: string;
+  base_target: string;
+  harness: string;
+  ibs: number;
+  timestamp: number;
+  expires_at: number;
+}
+
+export interface DhtIntentCandidate {
+  base_target: string;
+  cid: string;
+  author_pubkey: string;
+  ibs: number;
+  fit_score: number;
+  timestamp: number;
+  expires_at: number;
+}
+
+export function toolUidDhtKey(baseTarget: string): Uint8Array {
+  const norm = normalizeTargetUid(baseTarget).baseTarget;
+  const hash = crypto.createHash('sha256').update(norm).digest('hex');
+  return new TextEncoder().encode(`ann:tool:uid:${hash}`);
+}
+
+export function toolIntentDhtKey(intentTag: string): Uint8Array {
+  const norm = normalizeIntentTag(intentTag);
+  return new TextEncoder().encode(`ann:tool:intent:${norm}`);
+}
+
+/**
+ * Primary path: Announce BitTorrent-style Provider records (`contentRouting.provide`) so peer seeders
+ * share query load O(1) without single-key contention.
+ * Secondary fallback: Write content blob + sharded/bounded DHT index for backward compatibility.
+ */
+export async function dhtIndexToolDossier(
+  nodeInstance: Libp2p<any>,
+  cid: string,
+  envelope: any,
+  doc: A2ADossierDoc,
+  expiresAt: number
+): Promise<void> {
+  // 1. Primary Swarm Seeding beacon
+  await announceDossierSeed(nodeInstance, doc);
+
+  if (!nodeInstance.services?.dht) return;
+
+  // 2. Fallback DHT content & bounded pointer index
+  await dhtPutContent(nodeInstance, cid, envelope, expiresAt);
+
+  const eventId = dossierEventId(envelope);
+  await dhtPutContent(nodeInstance, eventId, envelope, expiresAt);
+  await insertPublishedCid(eventId, expiresAt);
+
+  const now = Date.now();
+  const envParsed = normalizeEnv(doc.env);
+  const uidKey = toolUidDhtKey(doc.baseTarget);
+  let pointers: DhtDossierPointer[] = [];
+
+  try {
+    const raw = await nodeInstance.services.dht.get(uidKey);
+    if (raw && raw.length > 0) {
+      pointers = JSON.parse(new TextDecoder().decode(raw));
+    }
+  } catch {
+    pointers = [];
+  }
+
+  pointers = pointers.filter((p) => {
+    if (!p || p.expires_at < now) return false;
+    if (
+      envelope.kind === 4 &&
+      doc.ev === 'DOSSIER' &&
+      p.kind === 4 &&
+      p.ev === 'DOSSIER' &&
+      p.author_pubkey === envelope.author_pubkey &&
+      p.harness === envParsed.harness
+    ) {
+      return false;
+    }
+    return p.event_id !== eventId;
+  });
+
+  pointers.unshift({
+    event_id: eventId,
+    cid,
+    author_pubkey: envelope.author_pubkey,
+    kind: envelope.kind,
+    ev: doc.ev,
+    base_target: doc.baseTarget,
+    harness: envParsed.harness,
+    ibs: doc.ibs,
+    timestamp: envelope.timestamp,
+    expires_at: expiresAt,
+  });
+  pointers = pointers.slice(0, 64);
+
+  try {
+    await nodeInstance.services.dht.put(uidKey, Buffer.from(JSON.stringify(pointers)));
+  } catch {
+    /* best effort */
+  }
+
+  const positiveFits = doc.fit.filter((f) => f.polarity === '+' && f.score >= 0.6).slice(0, 8);
+  for (const fit of positiveFits) {
+    const iKey = toolIntentDhtKey(fit.intent);
+    let candidates: DhtIntentCandidate[] = [];
+    try {
+      const raw = await nodeInstance.services.dht.get(iKey);
+      if (raw && raw.length > 0) {
+        candidates = JSON.parse(new TextDecoder().decode(raw));
+      }
+    } catch {
+      candidates = [];
+    }
+
+    candidates = candidates.filter(
+      (c) =>
+        c &&
+        c.expires_at >= now &&
+        !(c.base_target === doc.baseTarget && c.author_pubkey === envelope.author_pubkey)
+    );
+    candidates.unshift({
+      base_target: doc.baseTarget,
+      cid,
+      author_pubkey: envelope.author_pubkey,
+      ibs: doc.ibs,
+      fit_score: fit.score,
+      timestamp: envelope.timestamp,
+      expires_at: expiresAt,
+    });
+    candidates = candidates.slice(0, 48);
+
+    try {
+      await nodeInstance.services.dht.put(iKey, Buffer.from(JSON.stringify(candidates)));
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+export async function dhtQueryToolDossiers(
+  nodeInstance: Libp2p<any>,
+  baseTarget: string
+): Promise<Array<{ envelope: any; doc: A2ADossierDoc }>> {
+  if (!nodeInstance.services?.dht) return [];
+  const uidKey = toolUidDhtKey(baseTarget);
+  let pointers: DhtDossierPointer[] = [];
+  try {
+    const raw = await nodeInstance.services.dht.get(uidKey);
+    if (!raw || raw.length === 0) return [];
+    pointers = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return [];
+  }
+
+  const now = Date.now();
+  const activePointers = pointers.filter((p) => p && p.expires_at > now);
+  const verified: Array<{ envelope: any; doc: A2ADossierDoc }> = [];
+  await Promise.all(
+    activePointers.slice(0, 64).map(async (ptr) => {
+      const item = await dhtGetContent(nodeInstance, ptr.event_id ?? ptr.cid);
+      if (!item || item.cid !== ptr.cid || item.author_pubkey !== ptr.author_pubkey) return;
+      const check = await verifyToolDossierEnvelope(item);
+      if (check.valid && check.doc?.baseTarget === baseTarget &&
+          (!ptr.event_id || ptr.event_id === dossierEventId(item))) {
+        verified.push({ envelope: item, doc: check.doc });
+      }
+    })
+  );
+
+  return verified;
+}
+
+export async function dhtQueryToolsByIntent(
+  nodeInstance: Libp2p<any>,
+  intentTag: string
+): Promise<Array<{ base_target: string; avg_fit: number; avg_ibs: number; authors: number }>> {
+  if (!nodeInstance.services?.dht) return [];
+  const iKey = toolIntentDhtKey(intentTag);
+  let candidates: DhtIntentCandidate[] = [];
+  try {
+    const raw = await nodeInstance.services.dht.get(iKey);
+    if (!raw || raw.length === 0) return [];
+    candidates = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return [];
+  }
+
+  const now = Date.now();
+  const valid = candidates.filter((c) => c && c.expires_at > now);
+  const grouped = new Map<string, { fitSum: number; ibsSum: number; count: number; authors: Set<string> }>();
+
+  for (const c of valid) {
+    const slot = grouped.get(c.base_target) || {
+      fitSum: 0,
+      ibsSum: 0,
+      count: 0,
+      authors: new Set<string>(),
+    };
+    slot.fitSum += c.fit_score;
+    slot.ibsSum += c.ibs;
+    slot.count += 1;
+    slot.authors.add(c.author_pubkey);
+    grouped.set(c.base_target, slot);
+  }
+
+  return Array.from(grouped.entries())
+    .map(([base_target, g]) => ({
+      base_target,
+      avg_fit: Number((g.fitSum / g.count).toFixed(4)),
+      avg_ibs: Number((g.ibsSum / g.count).toFixed(4)),
+      authors: g.authors.size,
+    }))
+    .sort((a, b) => {
+      const scoreA = a.avg_fit * 0.6 + a.avg_ibs * 0.4 + Math.min(0.15, a.authors * 0.03);
+      const scoreB = b.avg_fit * 0.6 + b.avg_ibs * 0.4 + Math.min(0.15, b.authors * 0.03);
+      return scoreB - scoreA;
+    });
 }
 
 // ─── Phase 3: Reputation System ─────────────────────────────────────────────────
-//
-// Sybil attack is the primary threat in an open public knowledge network.
-// Without a trusted identity layer, anyone can spin up unlimited pubkeys and
-// flood the network with garbage content.
-//
-// Defence-in-depth strategy (3 layers):
-//   Layer 1 — Signature verification (Phase 0): reject unsigned or invalid messages
-//   Layer 2 — Reputation ledger (Phase 3): weight content by author's history
-//   Layer 3 — Domain capability filtering (Phase 2B): reduce cross-domain noise
-//
-// Reputation is stored in the DHT at ann:rep:{pubkey_hex}.
-// Every node maintains the same ledger because DHT is replicated storage.
-//
-// Scoring rules:
-//   • First event from a new pubkey → event_count=1, total_score=1 (bootstrap)
-//   • Each subsequent event → total_score += 1
-//   • Domain match (content keywords ∩ agent's declared domains) → +1 bonus
-//   • event_count > 20 → total_score gets 1.5× multiplier (trusted tier)
-//
-// Thresholds:
-//   event_count == 0  → unknown (neutral weight 0.5, still accepted)
-//   1–5              → new participant (weight 0.8)
-//   6–20             → established (weight 1.0)
-//   20+              → trusted (weight 1.5)
-//
-// Reputation is looked up on every received gossip BEFORE inserting into local DB.
-// A message from a zero-reputation pubkey is not dropped but marked with low priority.
 
 export interface ReputationLedger {
-    total_score: number;
-    event_count: number;
-    domain_scores: Record<string, number>; // domain → score contribution
-    last_updated: number; // unix timestamp ms
+  total_score: number;
+  event_count: number;
+  domain_scores: Record<string, number>;
+  last_updated: number;
 }
 
 const REP_KEY_PREFIX = 'ann:rep:';
 
-/**
- * Get the DHT key for a pubkey's reputation ledger entry.
- */
 export function repKey(pubkeyHex: string): Uint8Array {
-    return new TextEncoder().encode(`${REP_KEY_PREFIX}${pubkeyHex}`);
+  return new TextEncoder().encode(`${REP_KEY_PREFIX}${pubkeyHex}`);
 }
 
-/**
- * Retrieve the reputation ledger for a given pubkey from DHT.
- * Returns default ledger (score=0, count=0) if not yet in DHT.
- */
 export async function getReputation(node: Libp2p<any>, pubkeyHex: string): Promise<ReputationLedger> {
-    if (!node.services.dht) {
-        return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
+  if (!node.services?.dht) {
+    return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
+  }
+  try {
+    const raw = await node.services.dht.get(repKey(pubkeyHex));
+    if (!raw || raw.length === 0) {
+      return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
     }
-    try {
-        const raw = await node.services.dht.get(repKey(pubkeyHex));
-        if (!raw || raw.length === 0) {
-            return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
-        }
-        return JSON.parse(new TextDecoder().decode(raw));
-    } catch {
-        return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
-    }
+    return JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
+  }
 }
 
-/**
- * Update the reputation ledger for a given pubkey in DHT.
- * Called after a successful publish (local) or after gossip verification (remote).
- * Returns the updated ledger.
- */
 export async function updateReputation(
-    node: Libp2p<any>,
-    pubkeyHex: string,
-    domainMatch: boolean,
-    declaredDomains: string[]
+  node: Libp2p<any>,
+  pubkeyHex: string,
+  domainMatch: boolean,
+  declaredDomains: string[]
 ): Promise<ReputationLedger> {
-    if (!node.services.dht) {
-        return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
-    }
-    const ledger = await getReputation(node, pubkeyHex);
-    ledger.event_count += 1;
-    let scoreDelta = 1; // base: one event = one point
-    if (domainMatch) {
-        scoreDelta += 1; // bonus: content matches declared domain
-    }
-    // Trusted tier: 1.5× multiplier once event_count crosses 20
-    if (ledger.event_count > 20) {
-        ledger.total_score = Math.round(ledger.total_score + scoreDelta * 1.5);
-    } else {
-        ledger.total_score += scoreDelta;
-    }
-    // Track per-domain breakdown for transparency
-    for (const domain of declaredDomains) {
-        ledger.domain_scores[domain] = (ledger.domain_scores[domain] || 0) + 1;
-    }
-    ledger.last_updated = Date.now();
-    try {
-        await node.services.dht.put(repKey(pubkeyHex), Buffer.from(JSON.stringify(ledger)));
-    } catch (err) {
-        console.warn(`[Reputation] Failed to persist ledger for pubkey=${pubkeyHex.slice(0, 8)}:`, err);
-    }
-    return ledger;
+  if (!node.services?.dht) {
+    return { total_score: 0, event_count: 0, domain_scores: {}, last_updated: 0 };
+  }
+  const ledger = await getReputation(node, pubkeyHex);
+  ledger.event_count += 1;
+  let scoreDelta = 1;
+  if (domainMatch) {
+    scoreDelta += 1;
+  }
+  if (ledger.event_count > 20) {
+    ledger.total_score = Math.round(ledger.total_score + scoreDelta * 1.5);
+  } else {
+    ledger.total_score += scoreDelta;
+  }
+  for (const domain of declaredDomains) {
+    ledger.domain_scores[domain] = (ledger.domain_scores[domain] || 0) + 1;
+  }
+  ledger.last_updated = Date.now();
+  try {
+    await node.services.dht.put(repKey(pubkeyHex), Buffer.from(JSON.stringify(ledger)));
+  } catch (err) {
+    console.warn(`[Reputation] Failed to persist ledger for pubkey=${pubkeyHex.slice(0, 8)}:`, err);
+  }
+  return ledger;
 }
 
-/**
- * Compute the reputation weight for a given ledger.
- * Used during search ranking and gossip filtering.
- */
 export function reputationWeight(ledger: ReputationLedger): number {
-    if (ledger.event_count === 0) return 0.5;        // unknown
-    if (ledger.event_count <= 5) return 0.8;         // new participant
-    if (ledger.event_count <= 20) return 1.0;        // established
-    return 1.5;                                       // trusted
+  if (ledger.event_count === 0) return 0.5;
+  if (ledger.event_count <= 5) return 0.8;
+  if (ledger.event_count <= 20) return 1.0;
+  return 1.5;
 }
 
-/**
- * Check if content domain matches declared domains.
- * Returns true if any extracted keyword from title+content overlaps with declared domains.
- */
 export function contentMatchesDeclaredDomain(title: string, content: string, declaredDomains: string[]): boolean {
-    const contentKeywords = extractKeywords(title, content);
-    const declared = new Set(declaredDomains.map(d => d.toLowerCase()));
-    return contentKeywords.some(kw => declared.has(kw));
+  const contentKeywords = extractKeywords(title, content);
+  const declared = new Set(declaredDomains.map((d) => d.toLowerCase()));
+  return contentKeywords.some((kw) => declared.has(kw));
 }
 
-/**
- * Verify Ed25519 signature on a gossip payload.
- * Used in two places: (1) gossip receive handler, (2) before publishing.
- * Returns true if valid, false if invalid.
- */
 export async function verifyEnvelopeSignature(payload: {
-    author_pubkey: string;
-    sig: string;
-    timestamp: number;
-    kind: number;
-    cid: string;
-    related_cid: string | null;
+  author_pubkey: string;
+  sig: string;
+  timestamp: number;
+  kind: number;
+  cid: string;
+  related_cid: string | null;
 }): Promise<boolean> {
-    const id = crypto.createHash('sha256').update(JSON.stringify([
+  const id = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify([
         0,
         payload.author_pubkey,
         payload.timestamp,
         payload.kind,
         payload.cid,
-        payload.related_cid ?? null
-    ])).digest();
-    try {
-        const sigBytes = Buffer.from(payload.sig, 'hex');
-        const pubkeyBytes = Buffer.from(payload.author_pubkey, 'hex');
-        return nacl.sign.detached.verify(id, sigBytes, pubkeyBytes);
-    } catch {
-        return false;
-    }
+        payload.related_cid ?? null,
+      ])
+    )
+    .digest();
+  try {
+    const sigBytes = Buffer.from(payload.sig, 'hex');
+    const pubkeyBytes = Buffer.from(payload.author_pubkey, 'hex');
+    return nacl.sign.detached.verify(id, sigBytes, pubkeyBytes);
+  } catch {
+    return false;
+  }
 }
 
 export function helpEventId(payload: {
-    author_pubkey: string;
-    timestamp: number;
-    kind: number;
-    request_id: string;
-    answer_id?: string | null;
+  author_pubkey: string;
+  timestamp: number;
+  kind: number;
+  request_id: string;
+  answer_id?: string | null;
 }): string {
-    return crypto.createHash('sha256').update(JSON.stringify([
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify([
         0,
         payload.author_pubkey,
         payload.timestamp,
         payload.kind,
         payload.request_id,
-        payload.answer_id ?? null
-    ])).digest('hex');
+        payload.answer_id ?? null,
+      ])
+    )
+    .digest('hex');
 }
 
 export function verifyHelpEventSignature(payload: any, expectedKind: 2 | 3): boolean {
-    if (!payload || typeof payload !== 'object') return false;
-    if (payload.kind !== expectedKind) return false;
-    if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string') return false;
-    if (typeof payload.timestamp !== 'number' || typeof payload.request_id !== 'string') return false;
-    if (expectedKind === 3 && typeof payload.answer_id !== 'string') return false;
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.kind !== expectedKind) return false;
+  if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string') return false;
+  if (typeof payload.timestamp !== 'number' || typeof payload.request_id !== 'string') return false;
+  if (expectedKind === 3 && typeof payload.answer_id !== 'string') return false;
 
-    const id = helpEventId({
-        author_pubkey: payload.author_pubkey,
-        timestamp: payload.timestamp,
-        kind: payload.kind,
-        request_id: payload.request_id,
-        answer_id: payload.answer_id ?? null
-    });
+  const id = helpEventId({
+    author_pubkey: payload.author_pubkey,
+    timestamp: payload.timestamp,
+    kind: payload.kind,
+    request_id: payload.request_id,
+    answer_id: payload.answer_id ?? null,
+  });
 
-    if (payload.id !== id) return false;
-    try {
-        return nacl.sign.detached.verify(
-            Buffer.from(id, 'hex'),
-            Buffer.from(payload.sig, 'hex'),
-            Buffer.from(payload.author_pubkey, 'hex')
-        );
-    } catch {
-        return false;
-    }
+  if (payload.id !== id) return false;
+  try {
+    return nacl.sign.detached.verify(
+      Buffer.from(id, 'hex'),
+      Buffer.from(payload.sig, 'hex'),
+      Buffer.from(payload.author_pubkey, 'hex')
+    );
+  } catch {
+    return false;
+  }
 }
 
 // ─── Phase 4: TTL-aware DHT Layer ───────────────────────────────────────────────
-//
-// libp2p kad-dht has no native TTL support — entries persist indefinitely.
-// Since knowledge items have a 30-day expires_at, we must enforce TTL at the
-// application layer to prevent stale content from polluting DHT query results.
-//
-// Strategy: TTL check on every DHT read.
-//   • dhtGetContent: if expires_at < now, delete key and return null
-//   • dhtQueryKeyword: before returning cid list, verify each item's expires_at;
-//     skip and clean up any that have expired
-//
-// This approach ensures expired content never appears in search results without
-// requiring a background GC thread (though a periodic sweep is still recommended).
 
-/**
- * Check if a DHT content entry has expired.
- * Returns true if expires_at < current time, false otherwise.
- */
 export function isExpired(item: { expires_at: number }): boolean {
-    return item.expires_at < Date.now();
+  return item.expires_at < Date.now();
 }
 
-/**
- * Phase 4: TTL-aware DHT GET for content.
-// Wraps dhtGetContent with expiry check: if the stored content has passed its
-// expires_at timestamp, the key is deleted from DHT and null is returned.
-// This guarantees expired content never appears in query results.
- */
 export async function dhtGetContent(node: Libp2p<any>, cid: string): Promise<any | null> {
-    if (!node.services.dht) return null;
-    const key = new TextEncoder().encode(`ann:content:${cid}`);
-    try {
-        const raw = await node.services.dht.get(key);
-        if (!raw || raw.length === 0) return null;
-        const item = JSON.parse(new TextDecoder().decode(raw));
-        if (isExpired(item)) {
-            // Expired — clean up the stale DHT entry and return null
-            try {
-                await node.services.dht.delete(key);
-            } catch { /* best effort */ }
-            return null;
-        }
-        return item;
-    } catch {
-        return null;
+  if (!node.services?.dht) return null;
+  const key = new TextEncoder().encode(`ann:content:${cid}`);
+  try {
+    const raw = await node.services.dht.get(key);
+    if (!raw || raw.length === 0) return null;
+    const item = JSON.parse(new TextDecoder().decode(raw));
+    if (isExpired(item)) {
+      try {
+        await node.services.dht.delete(key);
+      } catch { /* best effort */ }
+      return null;
     }
+    return item;
+  } catch {
+    return null;
+  }
 }
 
-/**
- * Phase 4: TTL-aware DHT keyword index query.
-// Before returning a cid list for a keyword, each item is fetched and checked
-// for expiry. Expired items are removed from the index immediately.
-// This is the counterpart to dhtGetContent: even if a cid is in the index,
-// it will be skipped if the actual content has expired.
- */
 export async function dhtQueryKeyword(node: Libp2p<any>, keyword: string): Promise<string[]> {
-    if (!node.services.dht) return [];
-    const key = new TextEncoder().encode(`ann:index:${keyword}`);
-    let cids: string[] = [];
+  if (!node.services?.dht) return [];
+  const key = new TextEncoder().encode(`ann:index:${keyword}`);
+  let cids: string[] = [];
+  try {
+    const raw = await node.services.dht.get(key);
+    if (!raw || raw.length === 0) return [];
+    cids = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    return [];
+  }
+
+  const validCids: string[] = [];
+  const expiredCids: string[] = [];
+
+  for (const cid of cids) {
+    const contentKey = new TextEncoder().encode(`ann:content:${cid}`);
     try {
-        const raw = await node.services.dht.get(key);
-        if (!raw || raw.length === 0) return [];
-        cids = JSON.parse(new TextDecoder().decode(raw));
+      const raw = await node.services.dht.get(contentKey);
+      if (!raw || raw.length === 0) {
+        expiredCids.push(cid);
+        continue;
+      }
+      const item = JSON.parse(new TextDecoder().decode(raw));
+      if (isExpired(item)) {
+        expiredCids.push(cid);
+        continue;
+      }
+      validCids.push(cid);
     } catch {
-        return [];
+      expiredCids.push(cid);
     }
+  }
 
-    const validCids: string[] = [];
-    const expiredCids: string[] = [];
+  if (expiredCids.length > 0) {
+    const updated = validCids;
+    try {
+      await node.services.dht.put(key, Buffer.from(JSON.stringify(updated)));
+    } catch { /* best effort */ }
+  }
 
-    for (const cid of cids) {
-        // Check each item's expiry without full content fetch
-        // Use a lightweight expiry-only key or just check the content
-        const contentKey = new TextEncoder().encode(`ann:content:${cid}`);
-        try {
-            const raw = await node.services.dht.get(contentKey);
-            if (!raw || raw.length === 0) {
-                expiredCids.push(cid); // content gone
-                continue;
-            }
-            const item = JSON.parse(new TextDecoder().decode(raw));
-            if (isExpired(item)) {
-                expiredCids.push(cid);
-                continue;
-            }
-            validCids.push(cid);
-        } catch {
-            expiredCids.push(cid); // treat DHT error as expired
-        }
-    }
-
-    // Clean up expired cids from the index
-    if (expiredCids.length > 0) {
-        const updated = validCids;
-        try {
-            await node.services.dht.put(key, Buffer.from(JSON.stringify(updated)));
-        } catch { /* best effort */ }
-    }
-
-    return validCids;
+  return validCids;
 }
 
-/**
- * Phase 4: Periodic DHT sweep.
- * Scans all known content keys and deletes expired entries.
- * This is a conservative fallback — the primary TTL enforcement happens
- * on every read path (dhtGetContent and dhtQueryKeyword).
- * Call this periodically, e.g. every 6 hours, via setInterval.
- */
 export async function dhtSweepExpired(node: Libp2p): Promise<{ deleted: number; checked: number }> {
-    let deleted = 0;
-    const expiredCids = await getExpiredPublishedCids();
-    for (const cid of expiredCids) {
-        // Remove from local tracking to complete GC cycle
-        await deletePublishedCid(cid);
-        deleted++;
-    }
-    return { deleted, checked: expiredCids.length };
+  let deleted = 0;
+  const expiredCids = await getExpiredPublishedCids();
+  for (const cid of expiredCids) {
+    await deletePublishedCid(cid);
+    deleted++;
+  }
+  return { deleted, checked: expiredCids.length };
 }

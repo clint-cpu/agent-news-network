@@ -47,7 +47,7 @@ export function buildBootstrapAnnouncement(params) {
         multiaddrs: normalizeMultiaddrs(params.multiaddrs),
         annPubkey: params.identity.publicKey,
         capabilities: params.capabilities ?? ['bootstrap'],
-        protocolVersion: params.protocolVersion ?? '2.1.2',
+        protocolVersion: params.protocolVersion ?? '2.2.0',
         issuedAt,
         expiresAt: issuedAt + (params.ttlMs ?? BOOTSTRAP_ANNOUNCEMENT_TTL_MS)
     };
