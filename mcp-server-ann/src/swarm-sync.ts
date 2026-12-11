@@ -76,7 +76,7 @@ export interface SwarmPullOptions {
 export interface SwarmPullResult {
   accepted: Array<{ envelope: any; doc: A2ADossierDoc }>;
   complete: boolean;
-  partial_reason?: 'budget_exhausted' | 'peer_timeout' | 'peer_error';
+  partial_reason?: 'budget_exhausted' | 'peer_timeout' | 'peer_error' | 'no_providers';
   stats: {
     peers_queried: number;
     peers_succeeded: number;
@@ -119,6 +119,7 @@ export interface ReconcileStats {
   reconnects: number;
   complete: boolean;
   cursorSaved: boolean;
+  pendingEventIds?: string[];
 }
 
 interface PersistedRangeCursor {
@@ -579,8 +580,8 @@ export function registerSwarmSyncProtocol(
             const offset = Math.max(0, Math.floor(Number(req.offset ?? 0) || 0));
             const limit = Math.max(1, Math.min(256, Math.floor(Number(req.limit ?? 64) || 64)));
             const pageLimit = Math.max(
-              4096,
-              Math.min(DIRECT_PAGE_BYTES, Number(req.max_bytes) || DIRECT_PAGE_BYTES)
+              0,
+              Math.min(DIRECT_PAGE_BYTES, Math.floor(Number(req.max_bytes ?? DIRECT_PAGE_BYTES)))
             );
             const manifest =
               req.op === 'MANIFEST_BY_TARGET' && typeof req.base_target === 'string'
@@ -605,28 +606,34 @@ export function registerSwarmSyncProtocol(
               const eventRows = await getDossierEventsByIds(manifest.entries.map((e) => e.event_id));
               const cids = Array.from(new Set(eventRows.map((e) => e.cid)));
               const bodiesMap = await getDossierBodiesByCids(cids);
-              const inline = encodeCompactFetchPayload({
-                events: eventRows,
-                bodiesByCid: bodiesMap,
-                requestedBodyCids: new Set(cids),
-                maxBytes: pageLimit,
+              const wrap = (inline: ReturnType<typeof encodeCompactFetchPayload>) => ({
+                op: 'MANIFEST_RESULT', envs: [], items: [], inline,
+                next_offset: manifest.nextOffset, has_more: false,
               });
-              await tracked.write({
-                op: 'MANIFEST_RESULT',
-                envs: [],
-                items: [],
-                inline,
-                next_offset: manifest.nextOffset,
-                has_more: false,
-              });
-              continue;
+              // If inline framing or an event will not fit, advertise the manifest
+              // so the caller can request the outstanding event on a larger link.
+              if (pageLimit >= Buffer.byteLength(JSON.stringify(wrap({ pks: [], cids: [], bodies: {}, events: [], truncated: false })))) {
+                const inline = encodeCompactFetchPayload({
+                  events: eventRows, bodiesByCid: bodiesMap, requestedBodyCids: new Set(cids),
+                  maxBytes: pageLimit, wrap,
+                });
+                if (!inline.truncated && eventRows.length === manifest.entries.length) {
+                  await tracked.write(wrap(inline));
+                  continue;
+                }
+              }
             }
 
             const envTable: string[] = [];
             const envIdxMap = new Map<string, number>();
             const items: Array<[string, string, number, 'D' | 'C' | 'E', number, number]> = [];
-            let estBytes = 128;
-            let pageTruncated = false;
+            const page = () => ({
+              op: 'MANIFEST_RESULT', envs: envTable, items, next_offset: offset + items.length,
+              has_more: items.length < manifest.entries.length || manifest.hasMore,
+            });
+            const headerBytes = Buffer.byteLength(JSON.stringify(page()));
+            if (headerBytes > pageLimit) break;
+            let entriesBytes = 0;
 
             for (const entry of manifest.entries) {
               let envIdx = envIdxMap.get(entry.env);
@@ -635,12 +642,7 @@ export function registerSwarmSyncProtocol(
                 envIdx = envTable.length;
                 envTable.push(entry.env);
                 envIdxMap.set(entry.env, envIdx);
-                envAdded = Buffer.byteLength(entry.env, 'utf8') + 4;
-              }
-              const rowBytes = 115 + envAdded;
-              if (items.length > 0 && estBytes + rowBytes > pageLimit) {
-                pageTruncated = true;
-                break;
+                envAdded = Buffer.byteLength(JSON.stringify(entry.env)) + Number(envIdx > 0);
               }
               items.push([
                 hexToB64Url(entry.event_id),
@@ -650,16 +652,17 @@ export function registerSwarmSyncProtocol(
                 envIdx,
                 entry.timestamp,
               ]);
-              estBytes += rowBytes;
+              const rowBytes = Buffer.byteLength(JSON.stringify(items[items.length - 1])) + Number(items.length > 1);
+              const headerGrowth = String(offset + items.length).length - String(offset).length
+                + Number(!page().has_more);
+              if (headerBytes + headerGrowth + entriesBytes + envAdded + rowBytes > pageLimit) {
+                items.pop();
+                if (envAdded) envTable.pop();
+                break;
+              }
+              entriesBytes += envAdded + rowBytes;
             }
-
-            await tracked.write({
-              op: 'MANIFEST_RESULT',
-              envs: envTable,
-              items,
-              next_offset: offset + items.length,
-              has_more: pageTruncated || manifest.hasMore,
-            });
+            await tracked.write(page());
             continue;
           }
 
@@ -674,8 +677,8 @@ export function registerSwarmSyncProtocol(
                 ? req.body_cids.slice(0, 256).map((c: string) => b64UrlToHex(String(c)))
                 : [];
             const maxBytes = Math.max(
-              4096,
-              Math.min(DIRECT_PAGE_BYTES, Number(req.max_bytes) || DIRECT_PAGE_BYTES)
+              0,
+              Math.min(DIRECT_PAGE_BYTES, Math.floor(Number(req.max_bytes ?? DIRECT_PAGE_BYTES)))
             );
             const events = await getDossierEventsByIds(eventIds);
             const requestedBodySet = includeAllBodies
@@ -1225,6 +1228,7 @@ export async function reconcileWithPeerV11(
 
       // Phase 2: Paginated pull & push bound to the persisted snapshot cursor
       let hitConnectionLimit = false;
+      let stalled = false;
 
       // 2a. Pull missing events from responder in pageBytes pages
       while (cursor.pendingPullIds.length > 0) {
@@ -1236,24 +1240,17 @@ export async function reconcileWithPeerV11(
           hitConnectionLimit = true;
           break;
         }
-        const effectivePageBytes = Math.max(4096, Math.min(pageBytes, remainingConnBudget - 2048));
         const chunkIds = cursor.pendingPullIds.slice(0, 128);
+        // Reserve the exact request footprint (using the larger page cap) and SYNC_DONE.
+        const request = { op: 'FETCH_EVENTS', event_ids: chunkIds.map(hexToB64Url), include_all_bodies: true, max_bytes: pageBytes };
+        const effectivePageBytes = Math.min(pageBytes, remainingConnBudget - Buffer.byteLength(JSON.stringify(request)) - 18);
+        if (effectivePageBytes < 88) {
+          stalled = pagesThisConn === 0;
+          hitConnectionLimit = true;
+          break;
+        }
 
-        // Request bodies for any CIDs we don't know yet (first request asks for all event_ids;
-        // responder sends bodies for unknown CIDs via two-step or directly)
-        // Since we don't know CIDs of missing event_ids yet, we pass an empty body_cids?
-        // Wait: in FETCH_EVENTS, if body_cids is omitted or ['*']? Let's pass all missing event_ids first
-        // with include_all_bodies or fetch event headers then missing bodies!
-        // Better: pass body_cids via known-local check: when pulling by event_id from M3, pass
-        // `request_all_bodies: true`? Wait: we want to avoid downloading bodies we already have locally!
-        // Simple & optimal: pass `body_cids` only for CIDs not yet in local SQLite, OR if we don't have
-        // CID mapping yet, request events with bodies on first pass (compact deduped per-page by CID!).
-        await tracked.write({
-          op: 'FETCH_EVENTS',
-          event_ids: chunkIds.map(hexToB64Url),
-          include_all_bodies: true,
-          max_bytes: effectivePageBytes,
-        });
+        await tracked.write({ ...request, max_bytes: effectivePageBytes });
         const resp = (await tracked.read()).msg;
         if (resp?.op !== 'FETCH_RESULT') {
           throw new Error('Unexpected FETCH_EVENTS response during M3 sync');
@@ -1277,21 +1274,17 @@ export async function reconcileWithPeerV11(
         totalPages += 1;
 
         const doneIds = new Set(accepted.map((a) => a.envelope.id));
-        // If responder no longer has some requested IDs (e.g. expired/pruned mid-sync) and did not truncate, drop them
-        if (!resp.truncated) {
-          for (const reqId of chunkIds) doneIds.add(reqId);
-        }
-        if (doneIds.size === 0) {
-          // Safety valve against stuck loop if a single event fails verification
-          doneIds.add(chunkIds[0]);
+        if (!chunkIds.some(id => doneIds.has(id))) {
+          stalled = true;
+          break;
         }
 
-        cursor.pendingPullIds = cursor.pendingPullIds.filter((id) => !doneIds.has(id));
+        cursor.pendingPullIds = cursor.pendingPullIds.filter((id) => !(doneIds.has(id) && chunkIds.includes(id)));
         await saveSyncCursor(peerKey, scopeKey, cursor);
       }
 
       // 2b. Push missing events to responder in pageBytes pages
-      while (!hitConnectionLimit && cursor.pendingPushIds.length > 0) {
+      while (!stalled && !hitConnectionLimit && cursor.pendingPushIds.length > 0) {
         const remainingConnBudget = maxConnBytes - connBytesUsed();
         if (
           (pagesThisConn > 0 && remainingConnBudget < Math.min(pageBytes, 8192)) ||
@@ -1300,8 +1293,14 @@ export async function reconcileWithPeerV11(
           hitConnectionLimit = true;
           break;
         }
-        const effectivePageBytes = Math.max(4096, Math.min(pageBytes, remainingConnBudget - 2048));
         const chunkIds = cursor.pendingPushIds.slice(0, 128);
+        const ackBytes = Buffer.byteLength(JSON.stringify({ op: 'PUSH_ACK', accepted_ids: chunkIds.map(hexToB64Url), missing_body_cids: [] }));
+        const effectivePageBytes = Math.min(pageBytes, remainingConnBudget - ackBytes - 18);
+        if (effectivePageBytes < 100) {
+          stalled = pagesThisConn === 0;
+          hitConnectionLimit = true;
+          break;
+        }
         const eventRows = await getDossierEventsByIds(chunkIds);
         const cids = Array.from(new Set(eventRows.map((e) => e.cid)));
         const bodiesMap = await getDossierBodiesByCids(cids);
@@ -1310,6 +1309,7 @@ export async function reconcileWithPeerV11(
           bodiesByCid: bodiesMap,
           requestedBodyCids: new Set(cids),
           maxBytes: effectivePageBytes,
+          wrap: payload => ({ op: 'PUSH_EVENTS', payload }),
         });
 
         await tracked.write({ op: 'PUSH_EVENTS', payload });
@@ -1321,17 +1321,17 @@ export async function reconcileWithPeerV11(
         const acked = new Set<string>(
           Array.isArray(ack.accepted_ids) ? ack.accepted_ids.map((id: string) => b64UrlToHex(String(id))) : []
         );
-        totalPushed += acked.size;
+        const sentIds = eventRows.slice(0, payload.events.length).map(row => row.event_id);
+        const confirmed = new Set(sentIds.filter(id => acked.has(id)));
+        totalPushed += confirmed.size;
         pagesThisConn += 1;
         totalPages += 1;
 
-        if (!payload.truncated) {
-          for (const id of chunkIds) acked.add(id);
+        if (!confirmed.size) {
+          stalled = true;
+          break;
         }
-        if (acked.size === 0) {
-          acked.add(chunkIds[0]);
-        }
-        cursor.pendingPushIds = cursor.pendingPushIds.filter((id) => !acked.has(id));
+        cursor.pendingPushIds = cursor.pendingPushIds.filter((id) => !confirmed.has(id));
         await saveSyncCursor(peerKey, scopeKey, cursor);
       }
 
@@ -1356,7 +1356,7 @@ export async function reconcileWithPeerV11(
         };
       }
 
-      if (!autoResume) {
+      if (!autoResume || stalled) {
         return {
           pulled: totalPulled,
           pushed: totalPushed,
@@ -1369,6 +1369,7 @@ export async function reconcileWithPeerV11(
           reconnects,
           complete: false,
           cursorSaved: true,
+          pendingEventIds: [...cursor.pendingPullIds, ...cursor.pendingPushIds],
         };
       }
       // Loop continues to open a fresh stream/connection and resume from persisted cursor
@@ -1410,14 +1411,14 @@ export async function reconcileWithPeer(
   if (!nodeInstance?.dialProtocol) {
     return {
       pulled: 0, pushed: 0, framesSent: 0, bytesTx: 0, bytesRx: 0,
-      protocol: '1.0.0', inSync: true, pagesCompleted: 0, reconnects: 0, complete: true, cursorSaved: false,
+      protocol: '1.0.0', inSync: false, pagesCompleted: 0, reconnects: 0, complete: false, cursorSaved: false,
     };
   }
   if (options.preferV11 !== false) {
     try {
       return await reconcileWithPeerV11(nodeInstance, remotePeer, verifyFn, options);
-    } catch {
-      // Fall back transparently to v1.0.0 if remote peer does not support v1.1.0
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== 'UnsupportedProtocolError') throw error;
     }
   }
   return reconcileWithPeerV10(nodeInstance, remotePeer, verifyFn);
@@ -1558,13 +1559,13 @@ export async function pullDossiersFromSwarmDetailed(
       events_deferred: 0,
     },
   };
-  if (!nodeInstance?.dialProtocol) return emptyResult;
+  if (!nodeInstance?.dialProtocol) return { ...emptyResult, complete: false, partial_reason: 'no_providers' };
 
   const selfId = nodeInstance.peerId?.toString?.();
   const maxPeers = options.maxPeers ?? 4;
   const perPeerLimit = Math.max(1, Math.min(256, options.perPeerLimit ?? MAX_ENVELOPES_PER_BATCH));
-  const maxTotalEvents = Math.max(1, options.maxTotalEvents ?? DEFAULT_QUERY_MAX_EVENTS);
-  const maxTotalBytes = Math.max(4096, options.maxTotalBytes ?? DEFAULT_QUERY_MAX_BYTES);
+  const maxTotalEvents = Math.max(0, options.maxTotalEvents ?? DEFAULT_QUERY_MAX_EVENTS);
+  const maxTotalBytes = Math.max(0, options.maxTotalBytes ?? DEFAULT_QUERY_MAX_BYTES);
   const preferV11 = options.preferV11 !== false;
 
   const dialTargets = new Map<string, any>();
@@ -1608,7 +1609,7 @@ export async function pullDossiersFromSwarmDetailed(
   }
 
   const chosenEntries = shuffleArray(Array.from(dialTargets.entries())).slice(0, maxPeers);
-  if (chosenEntries.length === 0) return emptyResult;
+  if (chosenEntries.length === 0) return { ...emptyResult, complete: false, partial_reason: 'no_providers' };
 
   const stats = emptyResult.stats;
   stats.peers_queried = chosenEntries.length;
@@ -1656,19 +1657,28 @@ export async function pullDossiersFromSwarmDetailed(
   const peerCursors: Record<string, number> = {};
   let timedOutOrFailed = false;
   let sawTimeout = false;
+  let truncatedByBudget = false;
 
   // Phase A: Query all chosen peers in parallel (v1.1 manifest first, automatic v1.0 fallback)
   await Promise.allSettled(
     chosenEntries.map(async ([peerId, target]) => {
       const isLimited = options.forceLimitedConnection ?? isLimitedPeerConnection(nodeInstance, target);
-      const pageBytes = options.pageBytes ?? (isLimited ? RELAY_PAGE_BYTES : DIRECT_PAGE_BYTES);
+      const pageBytes = Math.min(options.pageBytes ?? (isLimited ? RELAY_PAGE_BYTES : DIRECT_PAGE_BYTES),
+        Math.floor(maxTotalBytes / chosenEntries.length));
+      if (pageBytes < 80) {
+        truncatedByBudget = true;
+        peerCursors[peerId] = 0;
+        return;
+      }
 
       if (preferV11) {
+        let negotiated = false;
         try {
           const stream = await nodeInstance.dialProtocol(target, SWARM_SYNC_PROTOCOL_V1_1, {
             runOnLimitedConnection: true,
             signal: AbortSignal.timeout(4000),
           });
+          negotiated = true;
           const tracked = createByteTrackedStream(stream, 5000);
           try {
             await tracked.write({ ...v11ManifestOp, max_bytes: pageBytes });
@@ -1733,10 +1743,10 @@ export async function pullDossiersFromSwarmDetailed(
         } catch (err: any) {
           // Only fall back to v1.0 on protocol negotiation failure, not hard timeout
           const msg = String(err?.message || err || '');
-          if (err?.name === 'TimeoutError' || msg.includes('abort')) {
+          if (negotiated || err?.name !== 'UnsupportedProtocolError') {
             stats.peers_failed += 1;
             timedOutOrFailed = true;
-            sawTimeout = true;
+            if (err?.name === 'TimeoutError' || msg.includes('abort')) sawTimeout = true;
             return;
           }
         }
@@ -1793,7 +1803,6 @@ export async function pullDossiersFromSwarmDetailed(
   let remainingEventBudget = maxTotalEvents;
   let remainingByteBudget = Math.max(0, maxTotalBytes - stats.response_bytes);
   const deferredEventIds: string[] = [];
-  let truncatedByBudget = false;
 
   // Phase B: Merge v1.1 manifests across peers, deduplicate by event_id & local cache
   const mergedCandidates = new Map<string, CandidateEventMeta>();
@@ -1912,6 +1921,8 @@ export async function pullDossiersFromSwarmDetailed(
   const fetchedRawEvents: any[] = [];
   const fetchedBodies = new Map<string, string>(localBodies);
   const failedCandidates: CandidateEventMeta[] = [];
+  const primaryEventOwner = new Map<string, string>();
+  const fetchErrors = new Set<string>();
 
   const fetchFromPeer = async (
     peerId: string,
@@ -1942,13 +1953,15 @@ export async function pullDossiersFromSwarmDetailed(
           if (page > 0 && tracked.txBytes + tracked.rxBytes >= connCeiling - 8192) {
             break;
           }
-          await tracked.write({
-            op: 'FETCH_EVENTS',
-            event_ids: pendingEvs.slice(0, 128).map(hexToB64Url),
-            body_cids: Array.from(pendingBodies).slice(0, 128).map(hexToB64Url),
-            max_bytes: pageBytes,
-          });
-          const resp = (await tracked.read()).msg;
+          const request = { op: 'FETCH_EVENTS', event_ids: pendingEvs.slice(0, 128).map(hexToB64Url),
+            body_cids: Array.from(pendingBodies).slice(0, 128).map(hexToB64Url), max_bytes: pageBytes };
+          const linkBudget = connCeiling - tracked.txBytes - tracked.rxBytes - Buffer.byteLength(JSON.stringify(request)) - 18;
+          const reserved = Math.min(pageBytes, remainingByteBudget, linkBudget);
+          if (reserved < 88) break;
+          remainingByteBudget -= reserved;
+          await tracked.write({ ...request, max_bytes: reserved });
+          const { msg: resp, bytes } = await tracked.read();
+          remainingByteBudget += reserved - bytes;
           if (resp?.op !== 'FETCH_RESULT') break;
 
           const decoded = decodeCompactFetchPayload(resp, fetchedBodies);
@@ -1979,10 +1992,9 @@ export async function pullDossiersFromSwarmDetailed(
             }
           }
 
-          if (!resp.truncated || returnedThisPage.size === 0) {
-            break;
-          }
-          pendingEvs = pendingEvs.filter((id) => !returnedThisPage.has(id));
+          const next = pendingEvs.filter(id => !returnedThisPage.has(id));
+          if (next.length === pendingEvs.length || (!resp.truncated && returnedThisPage.size < request.event_ids.length)) break;
+          pendingEvs = next;
         }
         await tracked.write({ op: 'SYNC_DONE' }).catch(() => {});
         stats.request_bytes += tracked.txBytes;
@@ -2016,9 +2028,11 @@ export async function pullDossiersFromSwarmDetailed(
       fetchedRawEvents.push(...res.envelopes);
       for (const [cid, md] of res.bodies.entries()) fetchedBodies.set(cid, md);
 
-      if (!res.ok) {
-        for (const c of assignedEvents) {
-          if (!res.fetchedIds.has(c.eventId)) failedCandidates.push(c);
+      for (const c of assignedEvents) {
+        if (!res.fetchedIds.has(c.eventId)) {
+          if (!res.ok) fetchErrors.add(c.eventId);
+          primaryEventOwner.set(c.eventId, peerId);
+          failedCandidates.push(c);
         }
       }
     })
@@ -2031,8 +2045,8 @@ export async function pullDossiersFromSwarmDetailed(
     const failoverBodiesByPeer = new Map<string, Set<string>>();
 
     for (const c of failedCandidates) {
-      const primary = c.providers[0];
-      const alt = c.providers.find((p) => p !== primary);
+      const primary = primaryEventOwner.get(c.eventId);
+      const alt = c.providers.find(p => p !== primary && !peerTargetMap.get(p)?.isLimited) ?? c.providers.find(p => p !== primary);
       if (alt) {
         const arr = failoverEventsByPeer.get(alt) ?? [];
         arr.push(c.eventId);
@@ -2177,6 +2191,21 @@ export async function pullDossiersFromSwarmDetailed(
     }
   }
 
+  const unresolved = new Set(deferredEventIds);
+  for (const c of selectedV11) {
+    if (!verifiedIds.has(c.eventId)) {
+      unresolved.add(c.eventId);
+      if (fetchErrors.has(c.eventId)) timedOutOrFailed = true;
+    }
+  }
+  for (const env of orderedEnvelopesToVerify) {
+    const id = dossierEventId(env);
+    if (!verifiedIds.has(id)) {
+      unresolved.add(id);
+      if (remainingEventBudget > 0) timedOutOrFailed = true;
+    }
+  }
+  deferredEventIds.splice(0, deferredEventIds.length, ...unresolved);
   stats.events_verified = accepted.length;
   stats.events_deferred = deferredEventIds.length;
 

@@ -19,7 +19,7 @@
     "build": "rm -rf dist && tsc && chmod +x dist/index.js",
     "test": "vitest run --exclude 'src/__tests__/perf/**/*.test.ts'",
     "test:coverage": "vitest run --coverage --exclude 'src/__tests__/perf/**/*.test.ts'",
-    "test:perf": "vitest run src/__tests__/perf/ --reporter=verbose",
+    "test:perf": "vitest run src/__tests__/perf/ --reporter=verbose && ANN_PERF_GATE=1 vitest run src/__tests__/range-sync-m3.test.ts -t '5,000 identical' --reporter=verbose",
     "test:network": "node scripts/network-check.mjs",
     "test:e2e": "node tests/e2e-federation.mjs",
     "perf:report": "bash scripts/run-perf-tests.sh"

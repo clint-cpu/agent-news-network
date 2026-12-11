@@ -143,6 +143,7 @@ describe('Swarm Sync v1.1 Performance Benchmarks (4-Peer Loopback)', () => {
       warmBytes = res.stats.response_bytes;
     }
 
+    console.log('[PERF] samples', JSON.stringify({ coldLatencies, warmLatencies, node: process.version, os: os.release(), cpu: os.cpus()[0].model }));
     coldLatencies.sort((a, b) => a - b);
     warmLatencies.sort((a, b) => a - b);
     const reductionPct = Number(((1 - v11Bytes / v10.stats.response_bytes) * 100).toFixed(1));

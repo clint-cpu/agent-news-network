@@ -213,6 +213,9 @@ process.once('message', async (init) => {
       const db = await getDb();
       const row = await db.get('SELECT COUNT(*) AS n FROM dossier_events');
       process.send?.({ ack: cmd.reqId, count: row?.n ?? 0 });
+    } else if (cmd.cmd === 'signatures') {
+      const db = await getDb();
+      process.send?.({ ack: cmd.reqId, rows: await db.all('SELECT event_id, signature FROM dossier_events ORDER BY event_id') });
     } else if (cmd.cmd === 'eventIds') {
       const db = await getDb();
       const rows = await db.all('SELECT event_id FROM dossier_events ORDER BY event_id ASC');

@@ -668,25 +668,35 @@ export async function getDossierEventsByIds(eventIds) {
     }
     return out;
 }
-export async function listActiveDossierEventsInRange(options) {
-    const database = await getDb();
-    const now = Date.now();
-    const minTs = options?.minTimestamp ?? 0;
-    const maxTs = options?.maxTimestamp ?? Number.MAX_SAFE_INTEGER;
-    const limit = Math.max(1, Math.min(50_000, Math.floor(options?.limit ?? 20_000)));
-    const rows = await database.all(`SELECT event_id, cid, timestamp FROM dossier_events
-     WHERE expires_at > ? AND timestamp >= ? AND timestamp <= ?
-     ORDER BY timestamp ASC, event_id ASC
-     LIMIT ?`, now, minTs, maxTs, limit);
-    return rows.map((r) => ({
-        event_id: String(r.event_id),
-        cid: String(r.cid),
-        timestamp: Number(r.timestamp),
-    }));
+// A dedicated connection keeps the paginated scan on one WAL snapshot while
+// the regular connection continues serving writes.
+export async function* activeDossierRangePages(min, max) {
+    const reader = await open({ filename: resolveDbPath(), driver: sqlite3.Database, mode: sqlite3.OPEN_READONLY });
+    try {
+        await reader.exec('BEGIN');
+        const now = Date.now();
+        let timestamp = min;
+        let eventId = '';
+        for (;;) {
+            const page = await reader.all(`SELECT timestamp, event_id, expires_at FROM dossier_events
+         WHERE (timestamp, event_id) > (?, ?) AND timestamp <= ? AND expires_at > ?
+         ORDER BY timestamp, event_id LIMIT 2048`, timestamp, eventId, max, now);
+            if (!page.length)
+                break;
+            yield page;
+            const last = page[page.length - 1];
+            timestamp = last.timestamp;
+            eventId = last.event_id;
+        }
+        await reader.exec('COMMIT');
+    }
+    finally {
+        await reader.close();
+    }
 }
 export async function getSyncCursor(peerId, scopeKey) {
     const database = await getDb();
-    const row = await database.get(`SELECT cursor_json FROM sync_cursors WHERE peer_id = ? AND scope_key = ?`, peerId, scopeKey);
+    const row = await database.get(`SELECT cursor_json FROM sync_cursors WHERE peer_id = ? AND scope_key = ? AND updated_at > ?`, peerId, scopeKey, Date.now() - 24 * 60 * 60 * 1000);
     if (!row)
         return null;
     try {

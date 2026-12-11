@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { getDossierMutationVersion, listActiveDossierEventsInRange, resolveDbPath, } from './db.js';
+import { getDossierMutationVersion, activeDossierRangePages, getDb, resolveDbPath, } from './db.js';
 export const BUCKET_WINDOW_MS = 24 * 60 * 60 * 1000; // 1 UTC day per primary time bucket
 export const BUCKET_SPLIT_THRESHOLD = 512;
 export function hexToB64Url(hex) {
@@ -52,28 +52,19 @@ export function encodeCompactFetchPayload(params) {
         cidIndex.set(hex, idx);
         return idx;
     };
-    // Reserve small framing overhead inside the JSON envelope
-    let estimatedBytes = 96;
-    let truncated = false;
-    for (const ev of params.events) {
-        const needBody = params.requestedBodyCids.has(ev.cid) && params.bodiesByCid.has(ev.cid);
-        const bodyText = needBody ? params.bodiesByCid.get(ev.cid) : undefined;
-        const pkNew = !pkIndex.has(ev.author_pubkey);
-        const cidNew = !cidIndex.has(ev.cid);
-        const cidIdxExisting = cidIndex.get(ev.cid);
-        const bodyAlreadyIncluded = cidIdxExisting !== undefined && bodies[String(cidIdxExisting)] !== undefined;
-        const addedBytes = (pkNew ? 48 : 0) +
-            (cidNew ? 48 : 0) +
-            (bodyText && !bodyAlreadyIncluded ? Buffer.byteLength(bodyText, 'utf8') + 24 : 0) +
-            135; // event tuple (~120-135B)
-        // Always allow at least 1 event so a large single dossier can make progress
-        if (encodedEvents.length > 0 && estimatedBytes + addedBytes > params.maxBytes) {
-            truncated = true;
-            break;
-        }
+    const payload = { pks, cids, bodies, events: encodedEvents, truncated: false };
+    const wrap = params.wrap ?? ((page) => ({ op: 'FETCH_RESULT', ...page }));
+    const envelopeBytes = Buffer.byteLength(JSON.stringify(wrap(payload)));
+    let bytes = envelopeBytes;
+    let bodyCount = 0;
+    for (const [index, ev] of params.events.entries()) {
+        const newPk = !pkIndex.has(ev.author_pubkey);
+        const newCid = !cidIndex.has(ev.cid);
+        const bodyText = params.requestedBodyCids.has(ev.cid) ? params.bodiesByCid.get(ev.cid) : undefined;
         const pIdx = getPkIdx(ev.author_pubkey);
         const cIdx = getCidIdx(ev.cid);
-        if (bodyText && bodies[String(cIdx)] === undefined) {
+        const addBody = bodyText !== undefined && bodies[String(cIdx)] === undefined;
+        if (addBody) {
             bodies[String(cIdx)] = bodyText;
         }
         encodedEvents.push([
@@ -85,9 +76,33 @@ export function encodeCompactFetchPayload(params) {
             ev.timestamp,
             ev.expires_at,
         ]);
-        estimatedBytes += addedBytes;
+        const tuple = encodedEvents[encodedEvents.length - 1];
+        bytes += Buffer.byteLength(JSON.stringify(tuple)) + Number(index > 0);
+        if (newPk)
+            bytes += Buffer.byteLength(JSON.stringify(pks[pIdx])) + Number(pIdx > 0);
+        if (newCid)
+            bytes += Buffer.byteLength(JSON.stringify(cids[cIdx])) + Number(cIdx > 0);
+        if (addBody) {
+            bytes += Buffer.byteLength(JSON.stringify(String(cIdx))) + 1 + Buffer.byteLength(JSON.stringify(bodyText)) + Number(bodyCount > 0);
+            bodyCount++;
+        }
+        // A non-final prefix uses the one-byte-shorter JSON literal true.
+        if (bytes - Number(index + 1 < params.events.length) > params.maxBytes) {
+            encodedEvents.pop();
+            if (newPk)
+                pks.pop();
+            if (newCid)
+                cids.pop();
+            if (addBody)
+                delete bodies[String(cIdx)];
+            payload.truncated = true;
+            break;
+        }
     }
-    return { pks, cids, bodies, events: encodedEvents, truncated };
+    if (envelopeBytes - Number(payload.truncated) > params.maxBytes) {
+        throw new RangeError('Page budget cannot fit an empty protocol response');
+    }
+    return payload;
 }
 /**
  * Decode a compact FETCH_RESULT or PUSH_EVENTS payload back into standard signed envelopes
@@ -176,29 +191,30 @@ export async function getRangeBucketSnapshot(options) {
     const minTimestamp = Math.max(0, Math.floor(options?.minTimestamp ?? 0));
     const maxTimestamp = options?.maxTimestamp ?? Number.MAX_SAFE_INTEGER;
     const dbPath = resolveDbPath();
+    const db = await getDb();
+    const { data_version: dataVersion } = (await db.get('PRAGMA data_version'));
     const version = getDossierMutationVersion();
     const cacheKey = `${dbPath}|${minTimestamp}|${maxTimestamp}`;
     const cached = snapshotCache.get(cacheKey);
-    if (cached && cached.mutationVersion === version) {
+    if (cached && cached.mutationVersion === version && cached.dataVersion === dataVersion && Date.now() < cached.expiresAt) {
         return cached.snapshot;
     }
-    const rows = await listActiveDossierEventsInRange({
-        minTimestamp,
-        maxTimestamp,
-        limit: 50_000,
-    });
+    let expiresAt = Infinity;
     // Group into day buckets; rows are already ordered by (timestamp ASC, event_id ASC)
     const dayGroups = new Map();
     const allEventIds = [];
-    for (const row of rows) {
-        allEventIds.push(row.event_id);
-        const key = dayBucketKey(row.timestamp);
-        let list = dayGroups.get(key);
-        if (!list) {
-            list = [];
-            dayGroups.set(key, list);
+    for await (const rows of activeDossierRangePages(minTimestamp, maxTimestamp)) {
+        for (const row of rows) {
+            expiresAt = Math.min(expiresAt, row.expires_at);
+            allEventIds.push(row.event_id);
+            const key = dayBucketKey(row.timestamp);
+            let list = dayGroups.get(key);
+            if (!list) {
+                list = [];
+                dayGroups.set(key, list);
+            }
+            list.push(row.event_id);
         }
-        list.push(row.event_id);
     }
     // Sort event_ids lexicographically inside global & per-bucket digests for strict set-order invariance
     allEventIds.sort();
@@ -263,6 +279,8 @@ export async function getRangeBucketSnapshot(options) {
     snapshotCache.set(cacheKey, {
         cacheKey,
         mutationVersion: version,
+        dataVersion,
+        expiresAt,
         snapshot,
     });
     return snapshot;

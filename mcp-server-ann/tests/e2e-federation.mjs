@@ -14,7 +14,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { serializeA2AMd } from "../dist/a2a-md.js";
 import { dossierEventId, getDb, closeDb } from "../dist/db.js";
-import { computeDossierCid } from "../dist/p2p.js";
+import { ingestSwarmEnvelopes } from "../dist/swarm-sync.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { computeDossierCid, verifyToolDossierEnvelope } from "../dist/p2p.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "../..");
@@ -115,6 +117,105 @@ async function runMcpClient({ identityDir, dbPath, protocolMode = "v1.0", lagMs 
   }
 }
 
+async function runSeedRelay(root) {
+  const { target, common, conflicts } = createFixtures();
+  const signed = [common[0], conflicts[0]];
+  const children = new Set();
+  const client = new Client({ name: "ann-relay-test", version: "1" });
+  const envFor = (name, bootstrap) => ({
+    ...process.env, ANN_IDENTITY_DIR: join(root, name), ANN_DB_PATH: join(root, name, "ledger.sqlite"),
+    ANN_BOOTSTRAP_REPLACE_DEFAULTS: "true", ANN_BOOTSTRAP_NODES: bootstrap, ANN_USE_PEER_CACHE: "false",
+    ANN_ENABLE_MDNS: "false", ANN_ENABLE_UPNP: "false", ANN_BOOTSTRAP_PUBLIC_ADDRS: "",
+  });
+  async function start(name, bootstrap) {
+    const child = spawn(process.execPath, [join(MCP_DIR, "dist/index.js"), "--bootstrap"], {
+      env: { ...envFor(name, bootstrap), ANN_BOOTSTRAP_LISTEN: "/ip4/127.0.0.1/tcp/0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    children.add(child);
+    const address = await new Promise((resolve, reject) => {
+      let output = "";
+      let errors = "";
+      const timer = setTimeout(() => reject(new Error(name + " startup timeout: " + errors)), 20_000);
+      child.stderr.on("data", data => { errors = (errors + data).slice(-2048); });
+      child.once("error", err => { clearTimeout(timer); reject(err); });
+      child.once("exit", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(name + " exited: " + (signal ?? code) + " " + errors));
+      });
+      child.stdout.on("data", data => {
+        output = (output + data).slice(-4096);
+        const match = output.match(/Listening on: (.*)\n/);
+        if (match) {
+          const addr = match[1].split(", ").find(a => a.startsWith("/ip4/127.0.0.1/tcp/"));
+          clearTimeout(timer);
+          if (addr) resolve(addr);
+          else reject(new Error("Missing loopback listener: " + match[1]));
+        }
+      });
+    });
+    return { child, address };
+  }
+  async function stop(child) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+    children.delete(child);
+  }
+  try {
+    const envA = envFor("A", "");
+    const oldIdentity = process.env.ANN_IDENTITY_DIR;
+    process.env.ANN_IDENTITY_DIR = envA.ANN_IDENTITY_DIR;
+    process.env.ANN_DB_PATH = envA.ANN_DB_PATH;
+    try {
+      assert.equal((await ingestSwarmEnvelopes(null, signed, verifyToolDossierEnvelope, false)).length, 2);
+    } finally {
+      await closeDb();
+      if (oldIdentity === undefined) delete process.env.ANN_IDENTITY_DIR;
+      else process.env.ANN_IDENTITY_DIR = oldIdentity;
+    }
+    const a = await start("A", "");
+    const b = await start("B", a.address);
+    process.env.ANN_DB_PATH = envFor("B", "").ANN_DB_PATH;
+    const db = await getDb();
+    const deadline = Date.now() + 25_000;
+    while ((await db.get("SELECT COUNT(*) AS n FROM dossier_events")).n < 2) {
+      assert(Date.now() < deadline, "B did not persist both events from A");
+      await delay(100);
+    }
+    await closeDb();
+    await stop(a.child);
+    await stop(b.child);
+    const restarted = await start("B", "");
+    assert.equal(restarted.address.split("/").pop(), b.address.split("/").pop());
+    const envC = envFor("C", restarted.address);
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [join(MCP_DIR, "dist/index.js")], env: { ...envC, ANN_NODE_MODE: "light" },
+    }));
+    const until = Date.now() + 25_000;
+    for (;;) {
+      const report = await client.callTool({ name: "check_tool_dossier", arguments: { target } });
+      if (!report.isError && report.content.some(c => c.text?.includes("windows-regression-0"))) break;
+      assert(Date.now() < until, JSON.stringify(report.content));
+      await delay(200);
+    }
+    process.env.ANN_DB_PATH = envC.ANN_DB_PATH;
+    const ledger = await getDb();
+    for (const e of signed) {
+      const row = await ledger.get("SELECT * FROM tool_dossiers WHERE event_id = ?", e.id);
+      assert.equal(row?.author_pubkey, e.author_pubkey);
+      assert.equal(row.signature, e.sig);
+      assert((await verifyToolDossierEnvelope({ ...row, sig: row.signature })).valid);
+    }
+  } finally {
+    await closeDb();
+    await client.close();
+    await Promise.all(Array.from(children, stop));
+  }
+}
+
 function aborted(signal) {
   return new Promise((_, reject) => {
     signal.throwIfAborted();
@@ -208,6 +309,9 @@ async function main() {
     const reductionPct = Math.round((1 - v11Metrics.totalBytes / v10Metrics.totalBytes) * 1000) / 10;
     assert(reductionPct >= 65, `Expected >=65% byte reduction on v1.1, got ${reductionPct}% (${v11Metrics.totalBytes} vs ${v10Metrics.totalBytes})`);
     pass(`Live MCP four-peer v1.1 manifest sync (${reductionPct}% downlink reduction, ${v11Metrics.elapsedMs} ms)`);
+
+    await runSeedRelay(join(tmpBase, "relay"));
+    pass("A offline, B restarted, cold C retrieved both original signatures via MCP");
 
     const observeOut = await runCli(
       [
