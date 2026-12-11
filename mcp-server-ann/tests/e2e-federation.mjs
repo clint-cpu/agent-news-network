@@ -3,82 +3,114 @@
  * E2E Test: Agent News Network P2P node — publish, search, and signature verification.
  * Run: cd mcp-server-ann && node tests/e2e-federation.mjs
  */
-import { spawn } from "node:child_process";
+import { spawn, fork } from "node:child_process";
 import { readFile, rm, mkdtemp } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
+import assert from "node:assert/strict";
+import nacl from "tweetnacl";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { serializeA2AMd } from "../dist/a2a-md.js";
+import { dossierEventId, getDb, closeDb } from "../dist/db.js";
+import { computeDossierCid } from "../dist/p2p.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "../..");
 const MCP_DIR = join(ROOT, "mcp-server-ann");
 const PACKAGE_JSON = JSON.parse(await readFile(join(MCP_DIR, "package.json"), "utf8"));
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function createFixtures() {
+  const keys = nacl.sign.keyPair();
+  const author_pubkey = Buffer.from(keys.publicKey).toString("hex");
+  const target = "skill:loopback-review";
+  const timestamp = Date.now();
+  function event(i, ref) {
+    const kind = ref ? 5 : 4;
+    const a2a_md = serializeA2AMd({
+      ev: ref ? "CHALLENGE" : "DOSSIER", ref, target, samples: i + 1,
+      env: ref ? "cursor|model|win32" : "cursor|model|darwin", ibs: ref ? 0.2 : 0.9,
+      telem: { calls: 1, ok1: ref ? 0 : 1, retries: 0, ctx_tok: 0, lat_ms: 50 },
+      hsig: { out: ref ? "REPROMPT_FIX" : "NEXT_TASK", reprompt: ref ? 1 : 0, abort: 0, evict: 0, surv: null },
+      delta: ref ? { scope: "win32", shift: `windows-regression-${i}` } : undefined,
+    });
+    const fields = { kind, related_cid: ref ?? null, author_pubkey, timestamp,
+      cid: computeDossierCid({ kind, related_cid: ref, a2a_md }) };
+    const id = dossierEventId(fields);
+    const sig = Buffer.from(nacl.sign.detached(Buffer.from(id, "hex"), keys.secretKey)).toString("hex");
+    return { ...fields, id, sig, a2a_md, expires_at: timestamp + 86_400_000 };
+  }
+  const common = Array.from({ length: 64 }, (_, i) => event(i));
+  const conflicts = common.slice(0, 4).map((primary, i) => event(i, primary.cid));
+  return { target, common, conflicts };
+}
 
 async function runMcpClient({ identityDir, dbPath }) {
-  return new Promise((resolve, reject) => {
-    const serverPath = join(MCP_DIR, "dist", "index.js");
-    const child = spawn("node", [serverPath], {
-      cwd: MCP_DIR,
-      env: {
-        ...process.env,
-        ANN_IDENTITY_DIR: identityDir,
-        ANN_DB_PATH: dbPath || join(identityDir, "ledger.sqlite"),
-        ANN_NODE_MODE: "light",
-        ANN_BOOTSTRAP_REPLACE_DEFAULTS: "true",
-        ANN_BOOTSTRAP_NODES: "",
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+  const { target, common, conflicts } = createFixtures();
+  const peers = [];
+  const joins = [];
+  const responseSizes = [];
+  const client = new Client({ name: "ann-e2e", version: "1.0" });
+  const timeout = aborted(AbortSignal.timeout(45_000));
+  try {
+    const addresses = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
+      const peerDir = join(identityDir, `peer-${i}`);
+      const child = fork(join(__dirname, "dossier-provider.mjs"), [], {
+        env: { ...process.env, ANN_IDENTITY_DIR: peerDir, ANN_DB_PATH: join(peerDir, "ledger.sqlite") },
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
+      });
+      peers.push(child);
+      let onAddress, onConnect;
+      const address = new Promise(resolve => { onAddress = resolve; });
+      joins.push(new Promise(resolve => { onConnect = resolve; }));
+      child.on("message", msg => {
+        if (msg.address) onAddress(msg.address);
+        if (msg.connected) onConnect();
+        if (msg.responseBytes) responseSizes.push(msg.responseBytes);
+      });
+      child.send({ envelopes: i === 3 ? [...common.slice(0, 60), ...conflicts] : common, lag: i === 3 ? 150 : 0 });
+      return address;
+    }).map(p => Promise.race([p, timeout])));
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [join(MCP_DIR, "dist/index.js")],
+      env: { ...process.env, ANN_IDENTITY_DIR: identityDir, ANN_DB_PATH: dbPath,
+        ANN_NODE_MODE: "light", ANN_BOOTSTRAP_REPLACE_DEFAULTS: "true",
+        ANN_BOOTSTRAP_NODES: addresses.join(","), ANN_ENABLE_MDNS: "false", ANN_ENABLE_UPNP: "false" },
+    }));
+    const { tools } = await client.listTools();
+    for (const name of ["publish_knowledge", "search_knowledge", "request_help", "answer_help",
+      "check_tool_dossier", "log_tool_observation", "discuss_tool_dossier"]) {
+      assert(tools.some(t => t.name === name), `Missing MCP tool ${name}`);
+    }
+    await Promise.race([Promise.all(joins), timeout]);
+    const start = performance.now();
+    const result = await client.callTool({ name: "check_tool_dossier", arguments: { target } });
+    assert(!result.isError, JSON.stringify(result.content));
+    const report = result.content.map(c => c.text).join("\n");
+    const recalled = conflicts.filter((_, i) => report.includes(`windows-regression-${i}`)).length;
+    assert.equal(responseSizes.length, 4);
+    console.log(`Fixture: ${recalled}/4 conflicts, ${responseSizes.reduce((a,b) => a+b, 0)} response bytes, ${Math.round(performance.now()-start)} ms`);
+    assert(report.includes("@CONFLICTS"));
+    for (let i = 0; i < 4; i++) assert(report.includes(`windows-regression-${i}`), report);
+    process.env.ANN_DB_PATH = dbPath;
+    const db = await getDb();
+    assert.equal((await db.get("SELECT COUNT(*) AS n FROM dossier_events")).n, 68);
+  } finally {
+    await closeDb();
+    await client.close();
+    await Promise.all(peers.map(child => new Promise(resolve => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      child.once("exit", resolve);
+      child.kill();
+    })));
+  }
+}
 
-    let output = "";
-    let errOutput = "";
-    child.stdout.on("data", (d) => { output += d.toString(); });
-    child.stderr.on("data", (d) => { errOutput += d.toString(); });
-
-    // Send MCP initialize request
-    const initRequest = {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "e2e-test", version: "1.0.0" },
-      },
-    };
-
-    // Send tools/list request
-    const listToolsRequest = {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/list",
-      params: {},
-    };
-
-    const startedAt = Date.now();
-    let sentRequests = false;
-    const interval = setInterval(() => {
-      if (!sentRequests && output.includes("ANN P2P MCP Server connected via stdio")) {
-        child.stdin.write(JSON.stringify(initRequest) + "\n");
-        child.stdin.write(JSON.stringify(listToolsRequest) + "\n");
-        sentRequests = true;
-      }
-      if (output.includes("publish_knowledge") || Date.now() - startedAt > 8000) {
-        clearInterval(interval);
-        child.stdin.end();
-        child.kill();
-        resolve({ output, errOutput, code: 0 });
-      }
-    }, 250);
-
-    child.on("exit", (code) => {
-      if (code !== 0 && code !== null) {
-        reject(new Error(`MCP server exited with code ${code}. stderr: ${errOutput}`));
-      }
-    });
-    child.on("error", reject);
+function aborted(signal) {
+  return new Promise((_, reject) => {
+    signal.throwIfAborted();
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
 }
 
@@ -90,6 +122,8 @@ async function runCli(args, { identityDir, dbPath }) {
       env: {
         ...process.env,
         ANN_IDENTITY_DIR: identityDir,
+        ANN_NODE_MODE: "light", ANN_BOOTSTRAP_REPLACE_DEFAULTS: "true",
+        ANN_BOOTSTRAP_NODES: "/ip4/127.0.0.1/tcp/1/p2p/12D3KooWBtrKgF9kRsP6pZNzZZcofBGEjzGzDXivfs5ozKLGM126",
         ANN_DB_PATH: dbPath || join(identityDir, "ledger.sqlite"),
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -158,26 +192,8 @@ async function main() {
     pass("CLI doctor works");
 
     // Step 2: Start MCP server and list tools
-    const { output, errOutput } = await runMcpClient({ identityDir, dbPath });
-    const distIndex = await readFile(serverPath, "utf8");
-    const toolSurface = `${output}\n${distIndex}`;
-
-    if (!toolSurface.includes("publish_knowledge")) {
-      throw new Error("publish_knowledge tool not found in MCP response");
-    }
-    if (!toolSurface.includes("search_knowledge")) {
-      throw new Error("search_knowledge tool not found in MCP response");
-    }
-    if (!toolSurface.includes("request_help")) {
-      throw new Error("request_help tool not found in MCP response");
-    }
-    if (!toolSurface.includes("answer_help")) {
-      throw new Error("answer_help tool not found in MCP response");
-    }
-    if (!toolSurface.includes("check_tool_dossier") || !toolSurface.includes("log_tool_observation") || !toolSurface.includes("discuss_tool_dossier")) {
-      throw new Error("ANP v2.2 tool dossier MCP tools not found in MCP response");
-    }
-    pass("MCP tools listed correctly");
+    await runMcpClient({ identityDir, dbPath });
+    pass("Live MCP tool list and four-peer minority conflict recall");
 
     const observeOut = await runCli(
       [

@@ -10,6 +10,7 @@ import {
   normalizeTargetUid,
 } from './a2a-md.js';
 import {
+  dossierEventId,
   getToolDossierEnvelopesByCids,
   getToolDossierEnvelopesByIntent,
   getToolDossierEnvelopesByTarget,
@@ -184,7 +185,8 @@ export async function ingestSwarmEnvelopes(
   nodeInstance: Libp2p<any> | null,
   envelopes: any[],
   verifyFn: EnvelopeVerifierFn,
-  reseedNew = true
+  reseedNew = true,
+  verifiedIds = new Set<string>()
 ): Promise<Array<{ envelope: any; doc: A2ADossierDoc }>> {
   if (!Array.isArray(envelopes) || envelopes.length === 0) return [];
 
@@ -194,12 +196,15 @@ export async function ingestSwarmEnvelopes(
 
   for (const env of envelopes.slice(0, MAX_ENVELOPES_PER_BATCH)) {
     if (!env || typeof env !== 'object' || env.expires_at <= now) continue;
+    const eventId = dossierEventId(env);
+    if (verifiedIds.has(eventId)) continue;
     const check = await verifyFn(env);
     if (!check.valid || !check.doc) continue;
 
+    verifiedIds.add(eventId);
     const doc = check.doc;
     const envParsed = normalizeEnv(doc.env);
-    const repWeight = Math.max(0.5, Math.min(1.5, Number(env._rep_weight) || 0.8));
+    // A forwarded weight is unsigned. Unrated signers start at the unknown-author weight.
 
     await insertToolDossier(
       {
@@ -218,7 +223,7 @@ export async function ingestSwarmEnvelopes(
         related_cid: env.related_cid ?? null,
         author_pubkey: env.author_pubkey,
         signature: env.sig,
-        rep_weight: repWeight,
+        rep_weight: 0.5,
         timestamp: env.timestamp,
         expires_at: env.expires_at,
       },
@@ -519,7 +524,7 @@ export async function pullDossiersFromSwarm(
     ? { op: 'PULL_BY_TARGET', base_target: normalizeTargetUid(query.baseTarget).baseTarget }
     : { op: 'PULL_BY_INTENT', intent: normalizeIntentTag(query.intent || 'general') };
 
-  const collected: any[] = [];
+  const batches: any[][] = [];
 
   await Promise.allSettled(
     chosenPeers.map(async (target) => {
@@ -532,7 +537,7 @@ export async function pullDossiersFromSwarm(
         await writeJsonMsg(lp, reqPayload);
         const resp = await readJsonMsg(lp);
         if (resp?.op === 'PULL_RESULT' && Array.isArray(resp.envelopes)) {
-          collected.push(...resp.envelopes);
+          batches.push(resp.envelopes.slice(0, MAX_ENVELOPES_PER_BATCH));
         }
       } finally {
         try {
@@ -544,5 +549,10 @@ export async function pullDossiersFromSwarm(
     })
   );
 
-  return ingestSwarmEnvelopes(nodeInstance, collected, verifyFn, true);
+  const accepted: Array<{ envelope: any; doc: A2ADossierDoc }> = [];
+  const verifiedIds = new Set<string>();
+  for (const batch of batches) {
+    accepted.push(...await ingestSwarmEnvelopes(nodeInstance, batch, verifyFn, true, verifiedIds));
+  }
+  return accepted;
 }

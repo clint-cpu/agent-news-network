@@ -3,7 +3,7 @@ import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { RibltDecoder, RibltEncoder } from 'distillate/riblt';
 import { normalizeEnv, normalizeIntentTag, normalizeTargetUid, } from './a2a-md.js';
-import { getToolDossierEnvelopesByCids, getToolDossierEnvelopesByIntent, getToolDossierEnvelopesByTarget, insertToolDossier, listActiveDossierCids, listDistinctSeededTargetsAndIntents, } from './db.js';
+import { dossierEventId, getToolDossierEnvelopesByCids, getToolDossierEnvelopesByIntent, getToolDossierEnvelopesByTarget, insertToolDossier, listActiveDossierCids, listDistinctSeededTargetsAndIntents, } from './db.js';
 import { loadOrGenerateIdentity } from './identity.js';
 import { shuffleArray } from './peer-mesh.js';
 export const SWARM_SYNC_PROTOCOL = '/ann/dossier-sync/1.0.0';
@@ -123,7 +123,7 @@ export async function reseedLocalDossiers(nodeInstance) {
  * Verify incoming signed envelopes from peers, merge valid ones into SQLite (CRDT Set Union),
  * and optionally join the seeder swarm for newly learned tools.
  */
-export async function ingestSwarmEnvelopes(nodeInstance, envelopes, verifyFn, reseedNew = true) {
+export async function ingestSwarmEnvelopes(nodeInstance, envelopes, verifyFn, reseedNew = true, verifiedIds = new Set()) {
     if (!Array.isArray(envelopes) || envelopes.length === 0)
         return [];
     const localPubkey = loadOrGenerateIdentity().publicKey;
@@ -132,12 +132,16 @@ export async function ingestSwarmEnvelopes(nodeInstance, envelopes, verifyFn, re
     for (const env of envelopes.slice(0, MAX_ENVELOPES_PER_BATCH)) {
         if (!env || typeof env !== 'object' || env.expires_at <= now)
             continue;
+        const eventId = dossierEventId(env);
+        if (verifiedIds.has(eventId))
+            continue;
         const check = await verifyFn(env);
         if (!check.valid || !check.doc)
             continue;
+        verifiedIds.add(eventId);
         const doc = check.doc;
         const envParsed = normalizeEnv(doc.env);
-        const repWeight = Math.max(0.5, Math.min(1.5, Number(env._rep_weight) || 0.8));
+        // A forwarded weight is unsigned. Unrated signers start at the unknown-author weight.
         await insertToolDossier({
             cid: env.cid,
             kind: env.kind,
@@ -154,7 +158,7 @@ export async function ingestSwarmEnvelopes(nodeInstance, envelopes, verifyFn, re
             related_cid: env.related_cid ?? null,
             author_pubkey: env.author_pubkey,
             signature: env.sig,
-            rep_weight: repWeight,
+            rep_weight: 0.5,
             timestamp: env.timestamp,
             expires_at: env.expires_at,
         }, { localAuthorPubkey: localPubkey });
@@ -410,7 +414,7 @@ export async function pullDossiersFromSwarm(nodeInstance, query, verifyFn) {
     const reqPayload = query.baseTarget
         ? { op: 'PULL_BY_TARGET', base_target: normalizeTargetUid(query.baseTarget).baseTarget }
         : { op: 'PULL_BY_INTENT', intent: normalizeIntentTag(query.intent || 'general') };
-    const collected = [];
+    const batches = [];
     await Promise.allSettled(chosenPeers.map(async (target) => {
         const stream = await nodeInstance.dialProtocol(target, SWARM_SYNC_PROTOCOL, {
             runOnLimitedConnection: true,
@@ -421,7 +425,7 @@ export async function pullDossiersFromSwarm(nodeInstance, query, verifyFn) {
             await writeJsonMsg(lp, reqPayload);
             const resp = await readJsonMsg(lp);
             if (resp?.op === 'PULL_RESULT' && Array.isArray(resp.envelopes)) {
-                collected.push(...resp.envelopes);
+                batches.push(resp.envelopes.slice(0, MAX_ENVELOPES_PER_BATCH));
             }
         }
         finally {
@@ -433,5 +437,10 @@ export async function pullDossiersFromSwarm(nodeInstance, query, verifyFn) {
             }
         }
     }));
-    return ingestSwarmEnvelopes(nodeInstance, collected, verifyFn, true);
+    const accepted = [];
+    const verifiedIds = new Set();
+    for (const batch of batches) {
+        accepted.push(...await ingestSwarmEnvelopes(nodeInstance, batch, verifyFn, true, verifiedIds));
+    }
+    return accepted;
 }

@@ -30,7 +30,10 @@ import {
   insertToolDossier,
   listToolDossiersByIntent,
   listToolDossiersByTarget,
-  markObservationSettled,
+  commitSettlement,
+  dossierEventId,
+  findObservationReceipt,
+  getDb,
 } from './db.js';
 import { loadOrGenerateIdentity } from './identity.js';
 import {
@@ -156,11 +159,12 @@ export async function publishSignedToolEvent(params: {
   kind: 4 | 5;
   related_cid?: string | null;
   nodeMode?: NodeMode;
+  timestamp?: number;
 }): Promise<{ cid: string; id: string; doc: A2ADossierDoc }> {
   const sanitizedMd = validateOutboundText('a2a_md', params.a2a_md);
   const doc = parseA2AMd(sanitizedMd);
   const identity = loadOrGenerateIdentity();
-  const timestamp = Date.now();
+  const timestamp = params.timestamp ?? Date.now();
   const expires_at = timestamp + 1000 * 60 * 60 * 24 * 30; // 30 days TTL
   const related_cid = params.related_cid ?? doc.ref ?? null;
 
@@ -170,8 +174,7 @@ export async function publishSignedToolEvent(params: {
     related_cid,
   });
 
-  const payloadArray = [0, identity.publicKey, timestamp, params.kind, cid, related_cid];
-  const id = crypto.createHash('sha256').update(JSON.stringify(payloadArray)).digest('hex');
+  const id = dossierEventId({ author_pubkey: identity.publicKey, timestamp, kind: params.kind, cid, related_cid });
   const sig = Buffer.from(
     nacl.sign.detached(Buffer.from(id, 'hex'), Buffer.from(identity.privateKey, 'hex'))
   ).toString('hex');
@@ -253,12 +256,12 @@ export async function collectTargetRecords(
   ]);
 
   const localRows = await listToolDossiersByTarget(baseTarget, 64);
-  const byCid = new Map<string, SignedDossierRecord>();
+  const byEvent = new Map<string, SignedDossierRecord>();
 
   for (const row of localRows) {
     try {
       const doc = parseA2AMd(row.a2a_md);
-      byCid.set(row.cid, {
+      byEvent.set(row.event_id, {
         cid: row.cid,
         author_pubkey: row.author_pubkey,
         rep_weight: row.rep_weight ?? 1.0,
@@ -270,14 +273,18 @@ export async function collectTargetRecords(
     }
   }
 
+  const weights = new Map<string, number>();
   for (const { envelope, doc } of [...swarmPulled, ...remoteDhtItems]) {
-    if (!byCid.has(envelope.cid)) {
-      const ledger = await getReputation(p2pNode, envelope.author_pubkey);
-      const repWeight =
-        ledger.event_count > 0
-          ? reputationWeight(ledger)
-          : Math.max(0.5, Math.min(1.5, Number(envelope._rep_weight) || 0.5));
-      byCid.set(envelope.cid, {
+    const eventId = dossierEventId(envelope);
+    if (doc.baseTarget !== baseTarget) continue;
+    let repWeight = weights.get(envelope.author_pubkey);
+    if (repWeight === undefined) {
+      repWeight = reputationWeight(await getReputation(p2pNode, envelope.author_pubkey));
+      weights.set(envelope.author_pubkey, repWeight);
+    }
+    const existing = byEvent.get(eventId);
+    if (!existing || repWeight > (existing.rep_weight ?? 0.5)) {
+      byEvent.set(eventId, {
         cid: envelope.cid,
         author_pubkey: envelope.author_pubkey,
         rep_weight: repWeight,
@@ -312,7 +319,7 @@ export async function collectTargetRecords(
     }
   }
 
-  return Array.from(byCid.values());
+  return Array.from(byEvent.values());
 }
 
 /**
@@ -327,13 +334,14 @@ export async function settleObservationRow(
   options?: { forceBroadcast?: boolean; nodeMode?: NodeMode }
 ): Promise<{
   observation_id: string;
-  ibs: number;
+  ibs: number | null;
   verdict: string;
   broadcast_kind: 'NONE' | 'DOSSIER' | 'CHALLENGE';
   cid: string | null;
   a2a_md: string;
 }> {
-  const telem: TelemetryMetrics = JSON.parse(row.telem_json || '{}');
+  const observedTelemetry = JSON.parse(row.telem_json || '{}');
+  const telem = normalizeTelemetryInput(observedTelemetry);
   const directives: DirectiveEntry[] = JSON.parse(row.directives_json || '[]');
   const fileSnapshot: Record<string, string[]> = JSON.parse(row.file_snapshot_json || '{}');
   const initialHsig: Partial<HumanSignalSnapshot> = row.initial_hsig_json
@@ -346,6 +354,13 @@ export async function settleObservationRow(
     mergedFeedback.surv !== undefined && mergedFeedback.surv !== null
       ? mergedFeedback.surv
       : liveSurvival;
+
+  if (!Object.keys(observedTelemetry).length && !Object.keys(mergedFeedback).length && surv === null) {
+    await commitSettlement({ id: row.observation_id, score: null, evict: 0, cid: null,
+      priorCount: 0, publication: null, timestamp: Date.now() });
+    return { observation_id: row.observation_id, ibs: null, verdict: 'INSUFFICIENT_EVIDENCE',
+      broadcast_kind: 'NONE', cid: null, a2a_md: '' };
+  }
 
   const evict = mergedFeedback.evict ?? (mergedFeedback.out === 'TOOL_EVICTION' ? 1 : 0);
   const out: HumanOutcome =
@@ -372,10 +387,7 @@ export async function settleObservationRow(
     telem,
     ret: {
       distinct_sessions: priorRet.distinct_sessions,
-      recent_evict_rate:
-        evict > 0
-          ? (priorRet.recent_evict_rate * priorRet.total_samples + 1) / totalSamples
-          : (priorRet.recent_evict_rate * priorRet.total_samples) / totalSamples,
+      recent_evict_rate: (priorRet.previous_evictions + evict) / (priorRet.previous_count + 1),
     },
   });
 
@@ -428,14 +440,7 @@ export async function settleObservationRow(
           shift: `${row.intent} ${peerSynth.consensus_ibs.toFixed(2)} -> ${ibsResult.ibs.toFixed(2)}`,
         },
       });
-      const pub = await publishSignedToolEvent({
-        a2a_md: finalMd,
-        kind: 5,
-        related_cid: topPeer.cid,
-        nodeMode: options?.nodeMode,
-      });
       broadcastKind = 'CHALLENGE';
-      publishedCid = pub.cid;
     }
   }
 
@@ -479,22 +484,23 @@ export async function settleObservationRow(
     });
 
     if (options?.forceBroadcast || isMilestone || hasHighSignal) {
-      const pub = await publishSignedToolEvent({
-        a2a_md: finalMd,
-        kind: 4,
-        nodeMode: options?.nodeMode,
-      });
       broadcastKind = 'DOSSIER';
-      publishedCid = pub.cid;
     }
   }
 
-  await markObservationSettled({
-    observation_id: row.observation_id,
-    settled_ibs: ibsResult.ibs,
-    settled_evict: hsig.evict,
-    settled_cid: publishedCid,
-  });
+  const timestamp = Date.now();
+  let publication: string | null = null;
+  if (broadcastKind !== 'NONE') {
+    const kind = broadcastKind === 'CHALLENGE' ? 5 : 4;
+    const a2a_md = validateOutboundText('a2a_md', finalMd);
+    const related_cid = parseA2AMd(a2a_md).ref ?? null;
+    publishedCid = computeDossierCid({ a2a_md, kind, related_cid });
+    publication = JSON.stringify({ a2a_md, kind, related_cid, timestamp, author: identity.publicKey });
+  }
+  const won = await commitSettlement({ id: row.observation_id, score: ibsResult.ibs,
+    evict: hsig.evict, cid: publishedCid, priorCount: priorRet.total_samples, publication, timestamp });
+  if (!won) return settleObservationRow(row, feedbackOverride, options);
+  if (publication) await deliverSettlement(row.observation_id, options?.nodeMode);
 
   return {
     observation_id: row.observation_id,
@@ -506,6 +512,26 @@ export async function settleObservationRow(
   };
 }
 
+// The committed outbox survives restarts. Retransmission uses the original
+// timestamp and signed event ID, so a receiver can apply it idempotently.
+async function deliverSettlement(id: string, nodeMode?: NodeMode): Promise<void> {
+  const db = await getDb();
+  const now = Date.now();
+  const row = await db.get(`UPDATE staged_observations SET publish_lease=?
+    WHERE observation_id=? AND publish_json IS NOT NULL AND COALESCE(publish_lease,0)<=?
+      AND json_extract(publish_json,'$.author')=?
+    RETURNING publish_json`, now + 120_000, id, now, loadOrGenerateIdentity().publicKey);
+  if (!row) return;
+  try {
+    await publishSignedToolEvent({ ...JSON.parse(row.publish_json), nodeMode });
+    await db.run('UPDATE staged_observations SET publish_json=NULL, publish_lease=NULL WHERE observation_id=?', id);
+  } catch (error) {
+    await db.run('UPDATE staged_observations SET publish_lease=NULL WHERE observation_id=? AND publish_lease=?',
+      id, now + 120_000);
+    throw error;
+  }
+}
+
 /**
  * Sweep and settle all due observations whose quiet window has elapsed.
  */
@@ -514,6 +540,13 @@ export async function settlePendingObservations(options?: {
   now?: number;
   nodeMode?: NodeMode;
 }): Promise<Array<Awaited<ReturnType<typeof settleObservationRow>>>> {
+  const db = await getDb();
+  const pending = await db.all(`SELECT observation_id FROM staged_observations
+    WHERE publish_json IS NOT NULL AND COALESCE(publish_lease,0)<=?
+    AND json_extract(publish_json,'$.author')=? ORDER BY settled_at LIMIT 20`, Date.now(), loadOrGenerateIdentity().publicKey);
+  for (const item of pending) {
+    await deliverSettlement(item.observation_id, options?.nodeMode).catch(console.error);
+  }
   const rows = await getPendingObservations({
     dueOnly: options?.dueOnly ?? true,
     now: options?.now ?? Date.now(),
@@ -641,21 +674,23 @@ export async function logToolObservation(
     const prevFeedback = normalizeHumanFeedbackInput(args.prev_observation_feedback);
     let prevRow: any = null;
     if (typeof args.prev_observation_id === 'string' && args.prev_observation_id.trim().length > 0) {
-      const found = await getPendingObservations({ observationId: args.prev_observation_id.trim() });
-      prevRow = found[0] ?? null;
+      prevRow = await findObservationReceipt(args.prev_observation_id.trim());
     } else {
-      prevRow = await getLatestPendingObservation();
+      prevRow = await getLatestPendingObservation(PROCESS_SESSION_KEY);
     }
     if (prevRow) {
       const settledPrev = await settleObservationRow(prevRow, prevFeedback, { nodeMode });
       receipts.push(
-        `SETTLED_PREV obs=${settledPrev.observation_id.slice(0, 12)} ibs=${settledPrev.ibs.toFixed(2)} verdict=${settledPrev.verdict} net=${settledPrev.broadcast_kind}${settledPrev.cid ? ` cid=${settledPrev.cid.slice(0, 16)}` : ''}`
+        `SETTLED_PREV obs=${settledPrev.observation_id} ibs=${settledPrev.ibs?.toFixed(2) ?? 'na'} verdict=${settledPrev.verdict} net=${settledPrev.broadcast_kind}${settledPrev.cid ? ` cid=${settledPrev.cid.slice(0, 16)}` : ''}`
       );
     }
   }
 
   // Allow pure settlement calls when target is omitted
   if (!args.target || typeof args.target !== 'string' || args.target.trim().length === 0) {
+    if (args.prev_observation_feedback && receipts.length === 0) {
+      throw new Error('No staged observation in this session; provide the receipt ID or ANN_SESSION_ID');
+    }
     if (receipts.length > 0) {
       return receipts.join('\n');
     }
@@ -665,7 +700,14 @@ export async function logToolObservation(
   const normTarget = normalizeTargetUid(args.target);
   const normIntent = normalizeIntentTag(args.intent || 'general');
   const normEnv = normalizeEnv(args.env).raw;
-  const telem = normalizeTelemetryInput(args.telemetry);
+  const observedTelemetry = Object.fromEntries(
+    ['calls', 'ok1', 'retries', 'ctx_tok', 'lat_ms'].flatMap(key => {
+      const n = args.telemetry?.[key];
+      if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return [];
+      if ((key === 'calls' && n < 1) || (key === 'ok1' && n > 1)) return [];
+      return [[key, n]];
+    })
+  );
   const directives = normalizeDirectivesInput(args.directives);
   const initialHsig = normalizeHumanFeedbackInput(args.human_feedback);
   const fileSnapshot = Array.isArray(args.touched_files)
@@ -687,7 +729,7 @@ export async function logToolObservation(
     base_target: normTarget.baseTarget,
     env: normEnv,
     intent: normIntent,
-    telem_json: JSON.stringify(telem),
+    telem_json: JSON.stringify(observedTelemetry),
     directives_json: JSON.stringify(directives),
     file_snapshot_json: JSON.stringify(fileSnapshot),
     initial_hsig_json: Object.keys(initialHsig).length > 0 ? JSON.stringify(initialHsig) : null,
@@ -705,14 +747,14 @@ export async function logToolObservation(
     if (rows[0]) {
       const settled = await settleObservationRow(rows[0], initialHsig, { nodeMode });
       receipts.push(
-        `SETTLED_NOW obs=${observation_id.slice(0, 12)} target=${normTarget.target} ibs=${settled.ibs.toFixed(2)} verdict=${settled.verdict} net=${settled.broadcast_kind}${settled.cid ? ` cid=${settled.cid.slice(0, 16)}` : ''}`
+        `SETTLED_NOW obs=${observation_id} target=${normTarget.target} ibs=${settled.ibs?.toFixed(2) ?? 'na'} verdict=${settled.verdict} net=${settled.broadcast_kind}${settled.cid ? ` cid=${settled.cid.slice(0, 16)}` : ''}`
       );
       return receipts.join('\n');
     }
   }
 
   receipts.push(
-    `STAGED obs=${observation_id.slice(0, 12)} target=${normTarget.target} intent=${normIntent} tracked_files=${Object.keys(fileSnapshot).length} settle_in_s=${Math.round(getSettleWindowMs() / 1000)}`
+    `STAGED obs=${observation_id} target=${normTarget.target} intent=${normIntent} tracked_files=${Object.keys(fileSnapshot).length} settle_in_s=${Math.round(getSettleWindowMs() / 1000)}`
   );
   return receipts.join('\n');
 }

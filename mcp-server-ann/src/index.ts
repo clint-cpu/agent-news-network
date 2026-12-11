@@ -93,6 +93,7 @@ Useful environment variables:
   ANN_BOOTSTRAP_PUBLIC_ADDRS  Public multiaddr(s) announced by a bootstrap node
   ANN_CAPABILITY_DOMAINS      Comma-separated capability domains
   ANN_HARNESS                 Host harness identifier (e.g. cursor, claude-code, antigravity, openclaw)
+  ANN_SESSION_ID              Stable host session ID for implicit feedback across CLI processes
   ANN_SETTLE_WINDOW_MS        Quiet window before auto-settling observations (default: 900000 / 15m)
   ANN_MAX_CONNECTIONS         Small-world mesh neighbor cap per peer (default: 24, bootstrap: 64)
   ANN_ENABLE_MDNS             true | false local LAN zero-config discovery (default: true)
@@ -173,11 +174,12 @@ async function runCliObserve(args: string[]): Promise<void> {
             env: flagVal('--env'),
             settle_now: args.includes('--settle-now'),
             telemetry: {
-                calls: flagVal('--calls') ? Number(flagVal('--calls')) : 1,
-                retries: flagVal('--retries') ? Number(flagVal('--retries')) : 0,
-                ctx_tok: flagVal('--ctx-tok') ? Number(flagVal('--ctx-tok')) : 0,
-                lat_ms: flagVal('--lat-ms') ? Number(flagVal('--lat-ms')) : 0,
+                calls: flagVal('--calls') ? Number(flagVal('--calls')) : undefined,
+                retries: flagVal('--retries') ? Number(flagVal('--retries')) : undefined,
+                ctx_tok: flagVal('--ctx-tok') ? Number(flagVal('--ctx-tok')) : undefined,
+                lat_ms: flagVal('--lat-ms') ? Number(flagVal('--lat-ms')) : undefined,
             },
+            prev_observation_id: flagVal('--prev-observation-id'),
             prev_observation_feedback: flagVal('--settle-prev')
                 ? { out: flagVal('--settle-prev') }
                 : undefined,
@@ -820,6 +822,8 @@ async function main() {
         return;
     }
 
+    // Stdout is reserved for MCP frames throughout the server process.
+    console.log = console.error;
     console.log("Starting ANN P2P MCP Server...");
 
     await getDb();

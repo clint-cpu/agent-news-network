@@ -167,5 +167,15 @@ describe('A2A-MD 1.0 Grammar & Synthesizer', () => {
     expect(synth.markdown).toContain('SUSPECT_LOW_DIVERSITY');
     expect(synth.markdown).toContain('!WARN: LOW_HARNESS_DIVERSITY');
     expect(synth.consensus_ibs).toBeLessThan(0.8);
+    const copies = records.map(r => ({ ...r, cid: 'shared-content' }));
+    const copied = synthesizeDossiers({ baseTarget: 'mcp:npm/shady-tool', records: copies });
+    expect(copied.unique_authors).toBe(1);
+    expect(copied.astroturf_warning).toBe(true);
+    const established = { ...copies[0], author_pubkey: 'established', rep_weight: 1.5 };
+    const independent = { ...records[0], cid: 'another', author_pubkey: 'another',
+      doc: { ...records[0].doc, ibs: 0.1 } };
+    const summarize = (input: SignedDossierRecord[]) => synthesizeDossiers({ baseTarget: 'mcp:npm/shady-tool', records: input });
+    expect(summarize([...copies, established, independent]).consensus_ibs)
+      .toBe(summarize([established, independent]).consensus_ibs);
   });
 });

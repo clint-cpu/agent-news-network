@@ -21,7 +21,7 @@ import crypto from 'crypto';
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
-import { insertGlobalIndex, insertHelpAnswer, insertHelpRequest, insertToolDossier, getExpiredPublishedCids, deletePublishedCid, } from './db.js';
+import { insertGlobalIndex, insertHelpAnswer, insertHelpRequest, insertToolDossier, insertPublishedCid, dossierEventId, getExpiredPublishedCids, deletePublishedCid, } from './db.js';
 import { loadOrGenerateIdentity } from './identity.js';
 import { loadOrGeneratePeerPrivateKey } from './peer-identity.js';
 import { resolveBootstrapNodes } from './bootstrap-nodes.js';
@@ -266,11 +266,14 @@ export async function verifyToolDossierEnvelope(payload) {
         cid: payload.cid,
         related_cid: payload.related_cid ?? null,
     });
-    if (!sigOk) {
+    if (!sigOk || (payload.id !== undefined && payload.id !== dossierEventId(payload))) {
         return { valid: false };
     }
     try {
         const doc = parseA2AMd(payload.a2a_md);
+        if ((payload.kind === 4) !== (doc.ev === 'DOSSIER') ||
+            (payload.related_cid ?? null) !== (doc.ref ?? null))
+            return { valid: false };
         return { valid: true, doc };
     }
     catch {
@@ -344,9 +347,7 @@ export async function setupPubsubHandlers(nodeInstance, mode) {
                     return;
                 }
                 const ledger = await getReputation(nodeInstance, payload.author_pubkey);
-                const weight = ledger.event_count > 0
-                    ? reputationWeight(ledger)
-                    : Math.max(0.5, Math.min(1.5, Number(payload._rep_weight) || 0.5));
+                const weight = reputationWeight(ledger);
                 const envParsed = normalizeEnv(doc.env);
                 const intents = doc.fit.filter((f) => f.polarity === '+').map((f) => f.intent);
                 await insertToolDossier({
@@ -678,6 +679,9 @@ export async function dhtIndexToolDossier(nodeInstance, cid, envelope, doc, expi
         return;
     // 2. Fallback DHT content & bounded pointer index
     await dhtPutContent(nodeInstance, cid, envelope, expiresAt);
+    const eventId = dossierEventId(envelope);
+    await dhtPutContent(nodeInstance, eventId, envelope, expiresAt);
+    await insertPublishedCid(eventId, expiresAt);
     const now = Date.now();
     const envParsed = normalizeEnv(doc.env);
     const uidKey = toolUidDhtKey(doc.baseTarget);
@@ -702,9 +706,10 @@ export async function dhtIndexToolDossier(nodeInstance, cid, envelope, doc, expi
             p.harness === envParsed.harness) {
             return false;
         }
-        return p.cid !== cid;
+        return p.event_id !== eventId;
     });
     pointers.unshift({
+        event_id: eventId,
         cid,
         author_pubkey: envelope.author_pubkey,
         kind: envelope.kind,
@@ -773,26 +778,16 @@ export async function dhtQueryToolDossiers(nodeInstance, baseTarget) {
     const now = Date.now();
     const activePointers = pointers.filter((p) => p && p.expires_at > now);
     const verified = [];
-    const validCids = new Set();
-    await Promise.all(activePointers.map(async (ptr) => {
-        const item = await dhtGetContent(nodeInstance, ptr.cid);
-        if (!item)
+    await Promise.all(activePointers.slice(0, 64).map(async (ptr) => {
+        const item = await dhtGetContent(nodeInstance, ptr.event_id ?? ptr.cid);
+        if (!item || item.cid !== ptr.cid || item.author_pubkey !== ptr.author_pubkey)
             return;
         const check = await verifyToolDossierEnvelope(item);
-        if (check.valid && check.doc) {
+        if (check.valid && check.doc?.baseTarget === baseTarget &&
+            (!ptr.event_id || ptr.event_id === dossierEventId(item))) {
             verified.push({ envelope: item, doc: check.doc });
-            validCids.add(ptr.cid);
         }
     }));
-    if (validCids.size < pointers.length) {
-        const cleaned = activePointers.filter((p) => validCids.has(p.cid));
-        try {
-            await nodeInstance.services.dht.put(uidKey, Buffer.from(JSON.stringify(cleaned)));
-        }
-        catch {
-            /* best effort */
-        }
-    }
     return verified;
 }
 export async function dhtQueryToolsByIntent(nodeInstance, intentTag) {

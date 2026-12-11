@@ -456,28 +456,32 @@ export function synthesizeDossiers(params: {
 
   // Separate primary DOSSIERs from CHALLENGE / ENDORSE discourse replies
   const latestByAuthorHarness = new Map<string, SignedDossierRecord>();
-  const challenges: SignedDossierRecord[] = [];
-  const endorsements: SignedDossierRecord[] = [];
-
+  const discourse = new Map<string, SignedDossierRecord>();
   for (const rec of params.records) {
-    if (rec.doc.ev === 'CHALLENGE') {
-      challenges.push(rec);
-      continue;
-    }
-    if (rec.doc.ev === 'ENDORSE') {
-      endorsements.push(rec);
-      continue;
-    }
-    const envParsed = normalizeEnv(rec.doc.env);
-    const dedupeKey = `${rec.author_pubkey}::${envParsed.harness}`;
-    const prev = latestByAuthorHarness.get(dedupeKey);
-    if (!prev || rec.timestamp >= prev.timestamp) {
-      latestByAuthorHarness.set(dedupeKey, rec);
+    const primary = rec.doc.ev === 'DOSSIER';
+    const records = primary ? latestByAuthorHarness : discourse;
+    const key = primary
+      ? JSON.stringify([rec.author_pubkey, normalizeEnv(rec.doc.env).harness])
+      : JSON.stringify([rec.author_pubkey, rec.doc.ref]);
+    const previous = records.get(key);
+    if (!previous || rec.timestamp > previous.timestamp ||
+        (rec.timestamp === previous.timestamp && rec.cid > previous.cid)) {
+      records.set(key, rec);
     }
   }
-
-  const deduped = Array.from(latestByAuthorHarness.values());
-  if (deduped.length === 0 && challenges.length === 0) {
+  const challenges = [...discourse.values()].filter(r => r.doc.ev === 'CHALLENGE')
+    .sort((a, b) => b.timestamp - a.timestamp || a.cid.localeCompare(b.cid));
+  const endorsements = [...discourse.values()].filter(r => r.doc.ev === 'ENDORSE');
+  const primaryByCid = new Map<string, SignedDossierRecord>();
+  for (const rec of latestByAuthorHarness.values()) {
+    const old = primaryByCid.get(rec.cid);
+    if (!old || (rec.rep_weight ?? 0.8) > (old.rep_weight ?? 0.8) ||
+        (rec.rep_weight === old.rep_weight && rec.author_pubkey < old.author_pubkey)) {
+      primaryByCid.set(rec.cid, rec);
+    }
+  }
+  const deduped = [...primaryByCid.values()];
+  if (deduped.length === 0 && challenges.length === 0 && endorsements.length === 0) {
     return {
       markdown: [
         '---',
@@ -613,7 +617,8 @@ export function synthesizeDossiers(params: {
   const avgRep = totalRepWeight / Math.max(1, pool.length + endorsements.length);
 
   // Anti-astroturfing check: cluster of >=4 distinct newly minted low-rep keys all claiming identical harness
-  const astroturfWarning = uniqueAuthors >= 4 && uniqueHarnesses === 1 && avgRep <= 0.65;
+  const signerCount = new Set(params.records.map(r => r.author_pubkey)).size;
+  const astroturfWarning = signerCount >= 4 && uniqueHarnesses === 1 && avgRep <= 0.65;
 
   let consensusIbs = totalWeight > 0 ? weightedIbsSum / totalWeight : 0.5;
   if (astroturfWarning) {

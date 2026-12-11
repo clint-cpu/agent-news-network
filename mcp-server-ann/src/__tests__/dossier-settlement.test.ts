@@ -40,7 +40,7 @@ vi.mock('../p2p.js', async () => {
   };
 });
 
-import { closeDb } from '../db.js';
+import { closeDb, getDb, findObservationReceipt, getToolRetentionStats, runGarbageCollection } from '../db.js';
 import {
   checkToolDossier,
   logToolObservation,
@@ -79,6 +79,70 @@ describe('Zero-Touch Behavioral Settlement & Cross-Harness Auto-Debate', () => {
     delete process.env.ANN_DB_PATH;
     delete process.env.ANN_SETTLE_WINDOW_MS;
     fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  it('resolves receipts across processes and only infers previous observations in the current session', async () => {
+    process.env.ANN_IDENTITY_DIR = agentADir;
+    process.env.ANN_DB_PATH = path.join(agentADir, 'ledger.sqlite');
+    const stage = async (target: string) => {
+      const receipt = await logToolObservation({ target });
+      return receipt.match(/obs=([0-9a-f]{64}) /)![1];
+    };
+    const mine = await stage('skill:mine');
+    const other = await stage('skill:other');
+    const db = await getDb();
+    await db.run("UPDATE staged_observations SET session_key='other-session', created_at=created_at+999 WHERE observation_id=?", other);
+    await logToolObservation({ prev_observation_feedback: { out: 'NEXT_TASK' } });
+    expect((await findObservationReceipt(other)).target).toBe('skill:other');
+    await expect(findObservationReceipt(mine)).rejects.toThrow('already settled');
+    const args = { prev_observation_id: other.slice(0, 12), prev_observation_feedback: { out: 'NEXT_TASK' } };
+    const attempts = await Promise.allSettled([logToolObservation(args), logToolObservation(args)]);
+    expect(attempts.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect((await getToolRetentionStats('skill:other')).total_samples).toBe(1);
+    expect(publishedMessages).toHaveLength(2);
+    await expect(findObservationReceipt('f'.repeat(64))).rejects.toThrow('not found');
+    const id = await stage('skill:ambiguous');
+    await db.run('UPDATE staged_observations SET observation_id=? WHERE observation_id=?', mine.slice(0, 12) + id.slice(12), id);
+    await expect(findObservationReceipt(mine.slice(0, 12))).rejects.toThrow('Ambiguous');
+  });
+
+  it('recovers a pending publication after reopening the ledger, with one settled sample', async () => {
+    process.env.ANN_IDENTITY_DIR = agentADir;
+    process.env.ANN_DB_PATH = path.join(agentADir, 'ledger.sqlite');
+    const { startP2PNode } = await import('../p2p.js');
+    const node = await startP2PNode();
+    vi.mocked(node.services.pubsub.publish).mockRejectedValueOnce(new Error('temporarily offline'));
+    const target = 'skill:offline';
+    await expect(logToolObservation({ target, telemetry: { calls: 1 }, settle_now: true }))
+      .rejects.toThrow('temporarily offline');
+    const db = await getDb();
+    const pending = await db.get("SELECT settled_cid, publish_json FROM staged_observations WHERE status='settled'");
+    expect(JSON.parse(pending.publish_json).kind).toBe(4);
+    await closeDb();
+    await settlePendingObservations();
+    await settlePendingObservations();
+    expect(publishedMessages).toHaveLength(1);
+    expect(publishedMessages[0].payload.cid).toBe(pending.settled_cid);
+    expect((await getToolRetentionStats(target)).total_samples).toBe(1);
+  });
+
+  it('excludes observations without measured evidence, and counts valid samples beyond the recent window and GC', async () => {
+    process.env.ANN_IDENTITY_DIR = agentADir;
+    process.env.ANN_DB_PATH = path.join(agentADir, 'ledger.sqlite');
+    const target = 'skill:counter';
+    expect(await logToolObservation({ target, settle_now: true })).toContain('INSUFFICIENT_EVIDENCE');
+    expect((await getToolRetentionStats(target)).total_samples).toBe(0);
+    expect(publishedMessages).toHaveLength(0);
+    for (let i = 1; i <= 61; i++) {
+      const receipt = await logToolObservation({ target, telemetry: { calls: 1 }, settle_now: true });
+      if (i === 60) expect(receipt).toContain('net=DOSSIER');
+      if (i === 61) expect(receipt).toContain('net=NONE');
+    }
+    const db = await getDb();
+    await db.run('UPDATE staged_observations SET created_at=0');
+    await runGarbageCollection();
+    expect((await db.get('SELECT COUNT(*) AS n FROM staged_observations')).n).toBe(0);
+    expect((await getToolRetentionStats(target)).total_samples).toBe(61);
   });
 
   it('auto-settles Agent A positive session into DHT, serves Agent B backcheck, and auto-triggers CHALLENGE on Agent B rollback/eviction', async () => {

@@ -28,23 +28,47 @@ export async function closeDb(): Promise<void> {
 
 export async function getDb(): Promise<Database> {
   const dbPath = resolveDbPath();
+  if (opening) await opening;
   if (db && openedDbPath === dbPath) return db;
-  if (db && openedDbPath !== dbPath) {
-    await closeDb();
+  if (db) await closeDb();
+  opening = initializeDb(dbPath);
+  try {
+    db = await opening;
+    openedDbPath = dbPath;
+    return db;
+  } finally {
+    opening = null;
   }
+}
 
+let opening: Promise<Database> | null = null;
+
+async function initializeDb(dbPath: string): Promise<Database> {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = await open({ filename: dbPath, driver: sqlite3.Database });
+  try {
+    await db.exec('PRAGMA busy_timeout=5000');
+    if (await db.get("SELECT 1 FROM sqlite_master WHERE name='tool_dossiers' AND type='table'")) {
+      // VACUUM INTO includes committed WAL pages. Keep the pre-migration ledger
+      // private even when the containing directory has permissive defaults.
+      const backupDir = fs.mkdtempSync(dbPath + '.pre-p0-');
+      await db.run('VACUUM INTO ?', path.join(backupDir, 'ledger.sqlite'));
+      console.error('[DB] Pre-migration backup:', backupDir);
+    }
+    await initializeSchema(db);
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
+  console.log('[DB] Local ledger initialized with TTL support at', dbPath);
+  return db;
+}
 
-  db = await open({
-    filename: dbPath,
-    driver: sqlite3.Database,
-  });
-  openedDbPath = dbPath;
-
+async function initializeSchema(db: Database): Promise<void> {
   // Added expires_at for Aether-like TTL Garbage Collection
   await db.exec(`
     PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS global_index (
       cid TEXT PRIMARY KEY,
@@ -109,29 +133,6 @@ export async function getDb(): Promise<Database> {
     CREATE INDEX IF NOT EXISTS idx_help_answers_request ON help_answers(request_id);
     CREATE INDEX IF NOT EXISTS idx_help_answers_expires ON help_answers(expires_at);
 
-    CREATE TABLE IF NOT EXISTS tool_dossiers (
-      cid TEXT PRIMARY KEY,
-      kind INTEGER NOT NULL,
-      ev TEXT NOT NULL,
-      target TEXT NOT NULL,
-      base_target TEXT NOT NULL,
-      env TEXT NOT NULL,
-      harness TEXT NOT NULL,
-      verdict TEXT NOT NULL,
-      ibs REAL NOT NULL,
-      samples INTEGER NOT NULL,
-      intents_json TEXT NOT NULL,
-      a2a_md TEXT NOT NULL,
-      related_cid TEXT,
-      author_pubkey TEXT NOT NULL,
-      signature TEXT NOT NULL,
-      rep_weight REAL NOT NULL DEFAULT 1.0,
-      timestamp INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_tool_dossiers_base_target ON tool_dossiers(base_target);
-    CREATE INDEX IF NOT EXISTS idx_tool_dossiers_expires ON tool_dossiers(expires_at);
-
     CREATE TABLE IF NOT EXISTS staged_observations (
       observation_id TEXT PRIMARY KEY,
       session_key TEXT NOT NULL,
@@ -162,8 +163,84 @@ export async function getDb(): Promise<Database> {
     // Column already exists
   }
 
-  console.log('[DB] Local ledger initialized with TTL support at', dbPath);
-  return db;
+  await migrateDossierLedger(db);
+}
+
+export function dossierEventId(row: {
+  author_pubkey: string; timestamp: number; kind: number; cid: string; related_cid?: string | null;
+}): string {
+  return crypto.createHash('sha256').update(JSON.stringify([
+    0, row.author_pubkey, row.timestamp, row.kind, row.cid, row.related_cid ?? null,
+  ])).digest('hex');
+}
+
+async function migrateDossierLedger(db: Database): Promise<void> {
+  await db.exec('BEGIN IMMEDIATE');
+  try {
+    const current = await db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dossier_events'");
+    if (!current) {
+      await db.exec(`
+        CREATE TABLE dossier_bodies (
+          cid TEXT PRIMARY KEY, kind INTEGER NOT NULL, ev TEXT NOT NULL, target TEXT NOT NULL,
+          base_target TEXT NOT NULL, env TEXT NOT NULL, harness TEXT NOT NULL, verdict TEXT NOT NULL,
+          ibs REAL NOT NULL, samples INTEGER NOT NULL, intents_json TEXT NOT NULL,
+          a2a_md TEXT NOT NULL, related_cid TEXT
+        );
+        CREATE TABLE dossier_events (
+          event_id TEXT PRIMARY KEY, cid TEXT NOT NULL REFERENCES dossier_bodies(cid),
+          author_pubkey TEXT NOT NULL, signature TEXT NOT NULL, rep_weight REAL NOT NULL,
+          timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX dossier_events_cid ON dossier_events(cid);
+        CREATE INDEX dossier_events_expiry ON dossier_events(expires_at);
+        CREATE INDEX dossier_target ON dossier_bodies(base_target);
+        CREATE TABLE tool_sample_counts (base_target TEXT PRIMARY KEY, total INTEGER NOT NULL);
+        INSERT INTO tool_sample_counts SELECT base_target, COUNT(*) FROM staged_observations
+          WHERE status='settled' AND settled_ibs IS NOT NULL GROUP BY base_target;
+        -- Old clients stored the exact same tuple for omitted telemetry and a
+        -- perfect one-call run. For pending rows prefer an unknown measurement.
+        UPDATE staged_observations SET telem_json='{}' WHERE status='staged'
+          AND telem_json='{"calls":1,"ok1":1,"retries":0,"ctx_tok":0,"lat_ms":0}';
+        ALTER TABLE staged_observations ADD COLUMN publish_json TEXT;
+        ALTER TABLE staged_observations ADD COLUMN publish_lease INTEGER;
+        CREATE TRIGGER count_settlement AFTER UPDATE OF status ON staged_observations
+          WHEN OLD.status='staged' AND NEW.status='settled' AND NEW.settled_ibs IS NOT NULL BEGIN
+            INSERT INTO tool_sample_counts VALUES (NEW.base_target, 1)
+            ON CONFLICT(base_target) DO UPDATE SET total=total+1;
+          END;
+      `);
+      const legacy = await db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_dossiers'");
+      if (legacy) {
+        await db.exec(`INSERT INTO dossier_bodies
+          SELECT cid,kind,ev,target,base_target,env,harness,verdict,ibs,samples,intents_json,a2a_md,related_cid
+          FROM tool_dossiers`);
+        for (const row of await db.all('SELECT cid,kind,related_cid,author_pubkey,signature,rep_weight,timestamp,expires_at FROM tool_dossiers')) {
+          await db.run('INSERT INTO dossier_events VALUES (?,?,?,?,?,?,?)',
+            dossierEventId(row), row.cid, row.author_pubkey, row.signature, row.rep_weight, row.timestamp, row.expires_at);
+        }
+        await db.exec('DROP TABLE tool_dossiers');
+      }
+      await db.exec(`
+        CREATE VIEW tool_dossiers AS SELECT b.*, e.event_id, e.author_pubkey, e.signature,
+          e.rep_weight, e.timestamp, e.expires_at FROM dossier_bodies b JOIN dossier_events e USING(cid);
+        CREATE TRIGGER dossier_insert INSTEAD OF INSERT ON tool_dossiers BEGIN
+          INSERT INTO dossier_bodies VALUES (NEW.cid,NEW.kind,NEW.ev,NEW.target,NEW.base_target,
+            NEW.env,NEW.harness,NEW.verdict,NEW.ibs,NEW.samples,NEW.intents_json,NEW.a2a_md,NEW.related_cid)
+            ON CONFLICT(cid) DO NOTHING;
+          INSERT INTO dossier_events VALUES (NEW.event_id,NEW.cid,NEW.author_pubkey,NEW.signature,
+            NEW.rep_weight,NEW.timestamp,NEW.expires_at) ON CONFLICT(event_id) DO UPDATE SET rep_weight=MAX(dossier_events.rep_weight,excluded.rep_weight);
+        END;
+        CREATE TRIGGER dossier_cleanup AFTER DELETE ON dossier_events BEGIN
+          DELETE FROM dossier_bodies WHERE cid=OLD.cid AND NOT EXISTS
+            (SELECT 1 FROM dossier_events WHERE cid=OLD.cid);
+        END;
+      `);
+    }
+    await db.exec('COMMIT');
+  } catch (error) {
+    await db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export async function insertGlobalIndex(payload: any) {
@@ -208,9 +285,9 @@ export async function runGarbageCollection() {
   const deletedChunks = await database.run(`DELETE FROM local_chunks WHERE expires_at < ?`, now);
   await database.run(`DELETE FROM help_requests WHERE expires_at < ?`, now);
   await database.run(`DELETE FROM help_answers WHERE expires_at < ?`, now);
-  await database.run(`DELETE FROM tool_dossiers WHERE expires_at < ?`, now);
+  await database.run(`DELETE FROM dossier_events WHERE expires_at < ?`, now);
   await database.run(
-    `DELETE FROM staged_observations WHERE status = 'settled' AND created_at < ?`,
+    `DELETE FROM staged_observations WHERE status = 'settled' AND publish_json IS NULL AND created_at < ?`,
     sixtyDaysAgo
   );
 
@@ -369,19 +446,13 @@ export async function insertToolDossier(
   options?: { localAuthorPubkey?: string; maxExternalCache?: number }
 ): Promise<void> {
   const database = await getDb();
-  // Upsert primary DOSSIERs by replacing stale entries from the exact same (author_pubkey, base_target, harness)
-  if (row.kind === 4 && row.ev === 'DOSSIER') {
-    await database.run(
-      `DELETE FROM tool_dossiers WHERE kind = 4 AND ev = 'DOSSIER' AND author_pubkey = ? AND base_target = ? AND harness = ? AND timestamp <= ?`,
-      [row.author_pubkey, row.base_target, row.harness, row.timestamp]
-    );
-  }
   await database.run(
-    `INSERT OR IGNORE INTO tool_dossiers (
-      cid, kind, ev, target, base_target, env, harness, verdict, ibs, samples,
+    `INSERT INTO tool_dossiers (
+      event_id, cid, kind, ev, target, base_target, env, harness, verdict, ibs, samples,
       intents_json, a2a_md, related_cid, author_pubkey, signature, rep_weight, timestamp, expires_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
+      dossierEventId(row),
       row.cid,
       row.kind,
       row.ev,
@@ -415,42 +486,19 @@ export async function pruneExternalDossierCache(
   maxExternal = MAX_EXTERNAL_CACHED_DOSSIERS
 ): Promise<number> {
   const database = await getDb();
-  const countRow = await database.get(
-    `SELECT COUNT(*) as cnt FROM tool_dossiers WHERE author_pubkey != ?`,
-    localAuthorPubkey
-  );
-  const totalForeign = Number(countRow?.cnt ?? 0);
-  if (totalForeign <= maxExternal) return 0;
-
-  const excess = totalForeign - maxExternal;
   const res = await database.run(
-    `DELETE FROM tool_dossiers WHERE cid IN (
-      SELECT cid FROM tool_dossiers WHERE author_pubkey != ?
-      ORDER BY rep_weight ASC, timestamp ASC LIMIT ?
-    )`,
-    [localAuthorPubkey, excess]
+    `DELETE FROM dossier_events WHERE event_id IN (
+      SELECT event_id FROM dossier_events WHERE author_pubkey != ?
+      ORDER BY rep_weight DESC, timestamp DESC, event_id LIMIT -1 OFFSET ?
+    )`, localAuthorPubkey, maxExternal
   );
   return res.changes ?? 0;
 }
 
 function rowToSignedEnvelope(row: any): any {
   const relatedCid = row.related_cid ?? null;
-  const id = crypto
-    .createHash('sha256')
-    .update(
-      JSON.stringify([
-        0,
-        row.author_pubkey,
-        row.timestamp,
-        row.kind,
-        row.cid,
-        relatedCid,
-      ])
-    )
-    .digest('hex');
-
   return {
-    id,
+    id: row.event_id,
     sig: row.signature,
     cid: row.cid,
     kind: row.kind,
@@ -468,7 +516,7 @@ function rowToSignedEnvelope(row: any): any {
 export async function listActiveDossierCids(limit = 5000): Promise<string[]> {
   const database = await getDb();
   const rows = await database.all(
-    `SELECT cid FROM tool_dossiers WHERE expires_at > ? ORDER BY timestamp DESC LIMIT ?`,
+    `SELECT cid FROM dossier_events WHERE expires_at > ? GROUP BY cid ORDER BY MAX(timestamp) DESC LIMIT ?`,
     Date.now(),
     limit
   );
@@ -481,7 +529,7 @@ export async function getToolDossierEnvelopesByCids(cids: string[]): Promise<any
   const capped = Array.from(new Set(cids.slice(0, 100)));
   const placeholders = capped.map(() => '?').join(',');
   const rows = await database.all(
-    `SELECT * FROM tool_dossiers WHERE cid IN (${placeholders}) AND expires_at > ?`,
+    `SELECT * FROM tool_dossiers WHERE cid IN (${placeholders}) AND expires_at > ? ORDER BY timestamp DESC, event_id LIMIT 64`,
     [...capped, Date.now()]
   );
   return rows.map(rowToSignedEnvelope);
@@ -533,7 +581,7 @@ export async function listDistinctSeededTargetsAndIntents(limit = 256): Promise<
 export async function listToolDossiersByTarget(baseTarget: string, limit = 64): Promise<any[]> {
   const database = await getDb();
   return database.all(
-    `SELECT * FROM tool_dossiers WHERE base_target = ? AND expires_at > ? ORDER BY timestamp DESC LIMIT ?`,
+    `SELECT * FROM tool_dossiers WHERE base_target = ? AND expires_at > ? ORDER BY (ev='CHALLENGE') DESC, timestamp DESC, event_id LIMIT ?`,
     baseTarget,
     Date.now(),
     limit
@@ -576,7 +624,7 @@ export interface StagedObservationInput {
 export async function insertStagedObservation(obs: StagedObservationInput): Promise<void> {
   const database = await getDb();
   await database.run(
-    `INSERT OR REPLACE INTO staged_observations (
+    `INSERT INTO staged_observations (
       observation_id, session_key, target, base_target, env, intent,
       telem_json, directives_json, file_snapshot_json, initial_hsig_json,
       status, created_at, settle_after
@@ -626,58 +674,58 @@ export async function getPendingObservations(options?: {
   );
 }
 
-export async function getLatestPendingObservation(excludeObservationId?: string): Promise<any | null> {
+export async function findObservationReceipt(receipt: string): Promise<any> {
+  if (!/^(?:[0-9a-f]{12}|[0-9a-f]{64})$/i.test(receipt)) throw new Error('Invalid observation ID');
   const database = await getDb();
-  if (excludeObservationId) {
-    const row = await database.get(
-      `SELECT * FROM staged_observations WHERE status = 'staged' AND observation_id != ? ORDER BY created_at DESC LIMIT 1`,
-      excludeObservationId
-    );
-    return row ?? null;
-  }
-  const row = await database.get(
-    `SELECT * FROM staged_observations WHERE status = 'staged' ORDER BY created_at DESC LIMIT 1`
+  const rows = await database.all(
+    'SELECT * FROM staged_observations WHERE observation_id GLOB ? LIMIT 2',
+    receipt.toLowerCase() + (receipt.length === 12 ? '*' : '')
   );
-  return row ?? null;
+  if (!rows.length) throw new Error('Observation ID not found');
+  if (rows.length > 1) throw new Error('Ambiguous observation ID prefix');
+  if (rows[0].status !== 'staged') throw new Error('Observation already settled');
+  return rows[0];
 }
 
-export async function markObservationSettled(params: {
-  observation_id: string;
-  settled_ibs: number;
-  settled_evict: number;
-  settled_cid: string | null;
-  settled_at?: number;
-}): Promise<void> {
+export async function getLatestPendingObservation(sessionKey: string): Promise<any> {
+  return (await getDb()).get(`SELECT * FROM staged_observations WHERE status='staged'
+    AND session_key=? ORDER BY created_at DESC, rowid DESC LIMIT 1`, sessionKey);
+}
+
+// The conditional update and count trigger commit together. A competing settlement
+// either observes an already settled row or retries with the new sample count.
+export async function commitSettlement(params: {
+  id: string; score: number | null; evict: number; cid: string | null;
+  priorCount: number; publication: string | null; timestamp: number;
+}): Promise<boolean> {
   const database = await getDb();
-  await database.run(
-    `UPDATE staged_observations
-     SET status = 'settled', settled_ibs = ?, settled_evict = ?, settled_cid = ?, settled_at = ?
-     WHERE observation_id = ?`,
-    [
-      params.settled_ibs,
-      params.settled_evict,
-      params.settled_cid,
-      params.settled_at ?? Date.now(),
-      params.observation_id,
-    ]
-  );
+  const changed = await database.run(`UPDATE staged_observations SET status='settled',
+    settled_ibs=?, settled_evict=?, settled_cid=?, settled_at=?, publish_json=?
+    WHERE observation_id=? AND status='staged' AND
+      (? IS NULL OR COALESCE((SELECT total FROM tool_sample_counts
+        WHERE base_target=staged_observations.base_target),0)=?)`,
+    params.score, params.evict, params.cid, params.timestamp, params.publication,
+    params.id, params.score, params.priorCount);
+  if (changed.changes) return true;
+  await findObservationReceipt(params.id);
+  return false;
 }
 
 export async function getToolRetentionStats(baseTarget: string): Promise<{
   distinct_sessions: number;
   recent_evict_rate: number;
+  previous_evictions: number;
+  previous_count: number;
   total_samples: number;
   avg_ibs: number | null;
 }> {
   const database = await getDb();
   const rows = await database.all(
     `SELECT session_key, settled_ibs, settled_evict FROM staged_observations
-     WHERE base_target = ? AND status = 'settled' ORDER BY settled_at DESC LIMIT 50`,
+     WHERE base_target = ? AND status = 'settled' AND settled_ibs IS NOT NULL ORDER BY settled_at DESC LIMIT 50`,
     baseTarget
   );
-  if (rows.length === 0) {
-    return { distinct_sessions: 1, recent_evict_rate: 0, total_samples: 0, avg_ibs: null };
-  }
+  const count = await database.get("SELECT total FROM tool_sample_counts WHERE base_target=?", baseTarget);
   const sessions = new Set<string>(rows.map((r) => String(r.session_key)));
   const recentWindow = rows.slice(0, 10);
   const evicts = recentWindow.filter((r) => Number(r.settled_evict) > 0).length;
@@ -691,8 +739,10 @@ export async function getToolRetentionStats(baseTarget: string): Promise<{
 
   return {
     distinct_sessions: Math.max(1, sessions.size),
+    previous_evictions: recentWindow.slice(0, 9).filter(r => Number(r.settled_evict) > 0).length,
+    previous_count: Math.min(9, recentWindow.length),
     recent_evict_rate: recentWindow.length > 0 ? evicts / recentWindow.length : 0,
-    total_samples: rows.length,
+    total_samples: count?.total ?? 0,
     avg_ibs: avgIbs,
   };
 }
