@@ -174,7 +174,33 @@ async function main() {
     if (!toolSurface.includes("answer_help")) {
       throw new Error("answer_help tool not found in MCP response");
     }
+    if (!toolSurface.includes("check_tool_dossier") || !toolSurface.includes("log_tool_observation") || !toolSurface.includes("discuss_tool_dossier")) {
+      throw new Error("ANP v2.2 tool dossier MCP tools not found in MCP response");
+    }
     pass("MCP tools listed correctly");
+
+    const observeOut = await runCli(
+      [
+        "observe",
+        "--json",
+        JSON.stringify({
+          target: "mcp:npm/@playwright/mcp@0.0.28",
+          intent: "spa_interactive_debug",
+          env: "cursor|claude-sonnet-4|darwin-arm64",
+          telemetry: { calls: 3, ok1: 1, retries: 0, ctx_tok: 2200, lat_ms: 800 },
+          directives: ["*FIX scope selector to main container"],
+        }),
+      ],
+      { identityDir, dbPath }
+    );
+    if (!observeOut.output.includes("STAGED")) {
+      throw new Error("ann observe did not stage observation: " + observeOut.output);
+    }
+    const settleOut = await runCli(["settle"], { identityDir, dbPath });
+    if (!settleOut.output.includes("Settled 1 observation")) {
+      throw new Error("ann settle did not settle staged observation: " + settleOut.output);
+    }
+    pass("CLI observe and deferred settlement workflow works");
 
     // Step 3: Verify identity was generated
     const identityFile = join(identityDir, "identity.json");

@@ -2,23 +2,33 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { getDb, insertGlobalIndex, insertHelpAnswer, insertHelpRequest, listHelpAnswers, listHelpRequests, listRecentBroadcasts, resolveDbPath, searchSimilarVectors, runGarbageCollection, insertPublishedCid } from "./db.js";
-import { startP2PNode, stopP2PNode, encodeErasure, estimateNetworkSize, generateCID, dhtQueryKeyword, dhtGetContent, indexToDHT, extractKeywords, getReputation, updateReputation, reputationWeight, contentMatchesDeclaredDomain, dhtSweepExpired, HELP_REQUEST_TOPIC, HELP_ANSWER_TOPIC, helpEventId } from "./p2p.js";
+import { getDb, insertGlobalIndex, insertHelpAnswer, insertHelpRequest, listDistinctSeededTargetsAndIntents, listHelpAnswers, listHelpRequests, listRecentBroadcasts, resolveDbPath, searchSimilarVectors, runGarbageCollection, insertPublishedCid, } from "./db.js";
+import { startP2PNode, stopP2PNode, encodeErasure, estimateNetworkSize, generateCID, dhtQueryKeyword, dhtGetContent, indexToDHT, extractKeywords, getReputation, updateReputation, reputationWeight, contentMatchesDeclaredDomain, dhtSweepExpired, HELP_REQUEST_TOPIC, HELP_ANSWER_TOPIC, helpEventId, } from "./p2p.js";
 import { loadOrGenerateIdentity } from "./identity.js";
 import { resolveBootstrapNodes } from "./bootstrap-nodes.js";
 import { getBootstrapCachePath, loadBootstrapCache, mergeBootstrapAnnouncements } from "./bootstrap-registry.js";
+import { getPeerCachePath, loadPeerCache } from "./peer-mesh.js";
 import { generateEmbedding } from "./embedding.js";
 import { getPrivacyMode, sanitizeArtifacts, validateOutboundText } from "./privacy.js";
+import { checkToolDossier, discussToolDossier, getConfiguredNodeMode, logToolObservation, settlePendingObservations, } from "./settlement.js";
 import nacl from 'tweetnacl';
 import crypto from 'crypto';
 const VERSION = "2.1.2";
+export const ANN_MCP_INSTRUCTIONS = [
+    "ANN P2P Agent Tool Dossier & Memory Protocol (a2a-md/1.0):",
+    "1. BEFORE selecting, installing, or invoking an unfamiliar Skill, MCP server, CLI, or workflow, call `check_tool_dossier` with `intent` (and `target`/`candidates` if known) to inspect peer `@ROUTING`, `@CONFLICTS`, and `@MUST_APPLY_DIRS` (`*FIX`, `!TRAP`, `~TRIM`).",
+    "2. AFTER executing or abandoning an external Skill/MCP/workflow, call `log_tool_observation` with factual counters (`calls`, `ok1`, `retries`, `ctx_tok`, `lat_ms`), `touched_files`, and any discovered `!TRAP`/`*FIX` directives. Never ask the human to manually score tools.",
+    "3. On subsequent turns, piggyback observed human behavior via `prev_observation_feedback` (`NEXT_TASK`, `BUILD_UPON`, `REPROMPT_FIX`, `HARD_ABORT`, or `TOOL_EVICTION` with `alt_target`).",
+    "4. Dossier responses use machine-dense `a2a-md/1.0`; translate to natural language only when the human asks about a tool's reputation.",
+].join("\n");
 const server = new Server({
     name: "agent-news-network",
     version: VERSION,
 }, {
     capabilities: {
         tools: {}
-    }
+    },
+    instructions: ANN_MCP_INSTRUCTIONS,
 });
 function printHelp() {
     console.log(`Agent News Network (ANN) ${VERSION}
@@ -28,7 +38,9 @@ A peer-to-peer memory layer for AI agents.
 Usage:
   ann                         Start the MCP server over stdio
   ann --bootstrap             Run a dedicated public bootstrap node
-  ann doctor                  Check local ANN configuration and network readiness
+  ann doctor [--network]      Check local ANN configuration and network readiness
+  ann observe --json '<obj>'  Log or settle a tool behavioral observation from Harness hooks
+  ann settle                  Settle due local tool observations and sync high-signal dossiers
   ann --version               Print the current version
   ann --help                  Show this help
 
@@ -39,9 +51,14 @@ Useful environment variables:
   ANN_BOOTSTRAP_LISTEN        Listen multiaddr for dedicated bootstrap mode
   ANN_BOOTSTRAP_PUBLIC_ADDRS  Public multiaddr(s) announced by a bootstrap node
   ANN_CAPABILITY_DOMAINS      Comma-separated capability domains
-  ANN_IDENTITY_DIR            Directory for identity and bootstrap cache
+  ANN_HARNESS                 Host harness identifier (e.g. cursor, claude-code, antigravity, openclaw)
+  ANN_SETTLE_WINDOW_MS        Quiet window before auto-settling observations (default: 900000 / 15m)
+  ANN_MAX_CONNECTIONS         Small-world mesh neighbor cap per peer (default: 24, bootstrap: 64)
+  ANN_ENABLE_MDNS             true | false local LAN zero-config discovery (default: true)
+  ANN_ENABLE_UPNP             true | false automatic router port mapping (default: true)
+  ANN_IDENTITY_DIR            Directory for identity, datastore, and peer cache
   ANN_DB_PATH                 SQLite ledger path (default: ~/.ann/local_ann_ledger.sqlite)
-  ANN_NODE_MODE               full | light (default: full)
+  ANN_NODE_MODE               full | stealth | light (default: full equal-peer swarm node)
   ANN_PRIVACY_MODE            strict | balanced | open (default: strict)
   ANN_EMBEDDING_PROVIDER      hash | openai | local (default: hash)
 `);
@@ -51,12 +68,16 @@ async function runDoctor(checkNetwork = false) {
     const identity = loadOrGenerateIdentity();
     const bootstrapNodes = resolveBootstrapNodes();
     const cachedAnnouncements = mergeBootstrapAnnouncements(loadBootstrapCache());
+    const cachedPeers = loadPeerCache();
     const db = await getDb();
     await db.get('SELECT 1');
+    const seededSummary = await listDistinctSeededTargetsAndIntents(256);
     console.log(`Identity: ok (${identity.publicKey.slice(0, 12)}...)`);
     console.log(`SQLite ledger: ok`);
     console.log(`SQLite ledger path: ${resolveDbPath()}`);
-    console.log(`Bootstrap nodes: ${bootstrapNodes.length}`);
+    console.log(`Peer address book: ${cachedPeers.length} known equal peer(s) (${getPeerCachePath()})`);
+    console.log(`Swarm seeding inventory: ${seededSummary.totalDossiers} dossier(s) across ${seededSummary.targets.length} tool(s) & ${seededSummary.intents.length} intent(s)`);
+    console.log(`Bootstrap dial candidates: ${bootstrapNodes.length}`);
     console.log(`Bootstrap cache: ${cachedAnnouncements.length} verified announcement(s)`);
     console.log(`Bootstrap cache path: ${getBootstrapCachePath()}`);
     console.log(`Capability domains: ${process.env.ANN_CAPABILITY_DOMAINS || 'general'}`);
@@ -71,8 +92,11 @@ async function runDoctor(checkNetwork = false) {
         const node = await startP2PNode('full');
         await new Promise(resolve => setTimeout(resolve, 8000));
         const connections = node.getConnections();
+        const directConns = connections.filter((c) => !c.limits && !String(c.remoteAddr || '').includes('/p2p-circuit'));
+        const relayedConns = connections.length - directConns.length;
+        console.log(`Listen multiaddrs: ${node.getMultiaddrs().map((a) => a.toString()).join(', ') || 'none'}`);
         console.log(`Network dial: ${connections.length > 0 ? 'ok' : 'no peers connected'}`);
-        console.log(`Connected peers: ${connections.length}`);
+        console.log(`Connected peers: ${connections.length} (direct=${directConns.length}, relayed=${relayedConns})`);
         for (const connection of connections.slice(0, 10)) {
             console.log(`- ${connection.remotePeer.toString()} ${connection.remoteAddr?.toString?.() ?? ''}`);
         }
@@ -83,6 +107,38 @@ async function runDoctor(checkNetwork = false) {
         }
     }
     console.log('Network readiness: ok');
+}
+async function runCliObserve(args) {
+    await getDb();
+    const jsonIdx = args.indexOf('--json');
+    let payload = {};
+    if (jsonIdx >= 0 && args[jsonIdx + 1]) {
+        payload = JSON.parse(args[jsonIdx + 1]);
+    }
+    else {
+        const flagVal = (flag) => {
+            const idx = args.indexOf(flag);
+            return idx >= 0 ? args[idx + 1] : undefined;
+        };
+        payload = {
+            target: flagVal('--target'),
+            intent: flagVal('--intent'),
+            env: flagVal('--env'),
+            settle_now: args.includes('--settle-now'),
+            telemetry: {
+                calls: flagVal('--calls') ? Number(flagVal('--calls')) : 1,
+                retries: flagVal('--retries') ? Number(flagVal('--retries')) : 0,
+                ctx_tok: flagVal('--ctx-tok') ? Number(flagVal('--ctx-tok')) : 0,
+                lat_ms: flagVal('--lat-ms') ? Number(flagVal('--lat-ms')) : 0,
+            },
+            prev_observation_feedback: flagVal('--settle-prev')
+                ? { out: flagVal('--settle-prev') }
+                : undefined,
+        };
+    }
+    const receipt = await logToolObservation(payload, 'light');
+    console.log(receipt);
+    await stopP2PNode();
 }
 async function handleCliCommand() {
     const args = process.argv.slice(2);
@@ -98,12 +154,112 @@ async function handleCliCommand() {
         await runDoctor(args.includes('--network'));
         return true;
     }
+    if (args[0] === 'observe') {
+        await runCliObserve(args.slice(1));
+        return true;
+    }
+    if (args[0] === 'settle') {
+        await getDb();
+        const settled = await settlePendingObservations({ dueOnly: false, nodeMode: getConfiguredNodeMode() });
+        console.log(`Settled ${settled.length} observation(s).`);
+        await stopP2PNode();
+        return true;
+    }
     return false;
 }
 // Setup Tool Handlers
 server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
         tools: [
+            {
+                name: "check_tool_dossier",
+                description: "Query decentralized peer backchecks and A2A-MD routing directives (@ROUTING, !TRAP, *FIX) before choosing or invoking a Skill, MCP server, CLI, or workflow.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        intent: { type: "string", description: "Normalized job-role or task intent (e.g. 'spa_interactive_debug', 'pdf_table_extract')" },
+                        target: { type: "string", description: "Canonical tool URI (e.g. 'mcp:npm/@playwright/mcp', 'skill:chrome-devtools')" },
+                        candidates: { type: "array", items: { type: "string" }, description: "Optional list of candidate tool URIs to compare" },
+                        env: { type: "string", description: "Optional caller environment '<harness>|<model>|<os-arch>'" }
+                    }
+                }
+            },
+            {
+                name: "log_tool_observation",
+                description: "Passively stage tool execution telemetry, touched file snapshots, and implicit human behavioral reactions without asking the human for ratings.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        target: { type: "string", description: "Canonical tool URI (e.g. 'mcp:npm/@playwright/mcp@0.0.28', 'skill:embedded-captions')" },
+                        intent: { type: "string", description: "Task intent tag this tool was hired for" },
+                        env: { type: "string", description: "Runtime fingerprint '<harness>|<model>|<os-arch>'" },
+                        telemetry: {
+                            type: "object",
+                            properties: {
+                                calls: { type: "number" },
+                                ok1: { type: "number", description: "First-try valid execution ratio in [0, 1]" },
+                                retries: { type: "number" },
+                                ctx_tok: { type: "number", description: "Approximate output tokens injected into context" },
+                                lat_ms: { type: "number" }
+                            }
+                        },
+                        directives: {
+                            type: "array",
+                            items: { type: "string" },
+                            description: "Compact peer operational hints prefixed with '!TRAP ', '*FIX ', '^PRE ', or '~TRIM '"
+                        },
+                        touched_files: {
+                            type: "array",
+                            items: { type: "string" },
+                            description: "Workspace file paths created/modified by this tool/skill (hashed locally to measure artifact survival)"
+                        },
+                        human_feedback: {
+                            type: "object",
+                            properties: {
+                                out: { type: "string", enum: ["NEXT_TASK", "BUILD_UPON", "REPROMPT_FIX", "HARD_ABORT", "TOOL_EVICTION"] },
+                                reprompt: { type: "number" },
+                                abort: { type: "number" },
+                                surv: { type: "number" },
+                                evict: { type: "number" },
+                                alt_target: { type: "string" }
+                            }
+                        },
+                        prev_observation_id: { type: "string" },
+                        prev_observation_feedback: {
+                            type: "object",
+                            description: "Observed human reaction on this turn toward the previously staged tool observation",
+                            properties: {
+                                out: { type: "string", enum: ["NEXT_TASK", "BUILD_UPON", "REPROMPT_FIX", "HARD_ABORT", "TOOL_EVICTION"] },
+                                reprompt: { type: "number" },
+                                abort: { type: "number" },
+                                evict: { type: "number" },
+                                alt_target: { type: "string" }
+                            }
+                        },
+                        settle_now: { type: "boolean", description: "Set true only when human outcome is already terminal (e.g. immediate eviction)" }
+                    }
+                }
+            },
+            {
+                name: "discuss_tool_dossier",
+                description: "Publish a signed A2A-MD cross-harness ENDORSE or CHALLENGE reply linked to an existing peer dossier CID.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        target: { type: "string" },
+                        ref_cid: { type: "string", description: "CID of the peer dossier being endorsed or challenged" },
+                        stance: { type: "string", enum: ["ENDORSE", "CHALLENGE"] },
+                        intent: { type: "string" },
+                        env: { type: "string" },
+                        scope: { type: "string", description: "Boundary condition (e.g. 'WHEN env.os=win32-x64')" },
+                        shift: { type: "string", description: "Observed capability delta (e.g. 'auth_cookie_flow 0.88 -> 0.25')" },
+                        telemetry: { type: "object" },
+                        human_feedback: { type: "object" },
+                        directives: { type: "array", items: { type: "string" } }
+                    },
+                    required: ["target", "ref_cid", "stance"]
+                }
+            },
             {
                 name: "publish_knowledge",
                 description: "Publish a new piece of knowledge to the P2P Agent News Network.",
@@ -239,17 +395,28 @@ function signHelpEvent(params) {
     return { id, sig };
 }
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const nodeMode = getConfiguredNodeMode();
     switch (request.params.name) {
+        case "check_tool_dossier": {
+            const text = await checkToolDossier((request.params.arguments ?? {}), nodeMode);
+            return { content: [{ type: "text", text }] };
+        }
+        case "log_tool_observation": {
+            const text = await logToolObservation((request.params.arguments ?? {}), nodeMode);
+            return { content: [{ type: "text", text }] };
+        }
+        case "discuss_tool_dossier": {
+            const text = await discussToolDossier((request.params.arguments ?? {}), nodeMode);
+            return { content: [{ type: "text", text }] };
+        }
         case "publish_knowledge": {
             let { title, content, status, artifacts = [], related_cid } = request.params.arguments;
-            // Basic XSS/Content Safety Filtering
             if (typeof title === 'string') {
                 title = title.replace(/<script/gi, '&lt;script').replace(/<iframe/gi, '&lt;iframe');
             }
             if (typeof content === 'string') {
                 content = content.replace(/<script/gi, '&lt;script').replace(/<iframe/gi, '&lt;iframe');
             }
-            // Input validation
             if (typeof title !== 'string' || title.length === 0 || title.length > 512) {
                 throw new Error('title must be a non-empty string of at most 512 characters');
             }
@@ -265,30 +432,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             title = validateOutboundText('title', title);
             content = validateOutboundText('content', content);
             artifacts = sanitizeArtifacts(artifacts);
-            // Phase 4: Chunk and Encode the content
             const contentBuffer = Buffer.from(JSON.stringify({ content, status, artifacts, related_cid }), 'utf-8');
             const cid = generateCID(contentBuffer);
             const netSize = await estimateNetworkSize();
             const { shards } = await encodeErasure(contentBuffer, netSize);
-            // Generate real embedding
             const vector = await generateEmbedding(title + " " + content);
-            // Use real identity for signing
             const identity = loadOrGenerateIdentity();
             const timestamp = Date.now();
-            const expires_at = timestamp + 1000 * 60 * 60 * 24 * 30; // 30 days TTL
-            // Standard ANP Signature Format: id = sha256([0, pubkey, created_at, kind, content_cid, related_cid])
-            const kind = 1; // 1 = Knowledge Event
+            const expires_at = timestamp + 1000 * 60 * 60 * 24 * 30;
+            const kind = 1;
             const payloadArray = [0, identity.publicKey, timestamp, kind, cid, related_cid || null];
             const id = crypto.createHash('sha256').update(JSON.stringify(payloadArray)).digest('hex');
             const sig = Buffer.from(nacl.sign.detached(Buffer.from(id, 'hex'), Buffer.from(identity.privateKey, 'hex'))).toString('hex');
-            const p2pNode = await startP2PNode('full');
-            // Phase 3: Look up own reputation before publishing
+            const p2pNode = await startP2PNode(nodeMode);
             const declaredDomains = (process.env.ANN_CAPABILITY_DOMAINS || 'general')
                 .split(',').map(d => d.trim().toLowerCase());
             const domainMatch = contentMatchesDeclaredDomain(title, content, declaredDomains);
             const ledgerBefore = await getReputation(p2pNode, identity.publicKey);
             const weightBefore = reputationWeight(ledgerBefore);
-            // Publish index to gossipsub
             const indexPayload = JSON.stringify({
                 id,
                 sig,
@@ -305,7 +466,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 _rep_weight: weightBefore
             });
             await p2pNode.services.pubsub.publish('ann-global-index', new TextEncoder().encode(indexPayload));
-            // Also insert into local DB so the publishing node can search its own content immediately
             await insertPublishedCid(cid, expires_at);
             await insertGlobalIndex({
                 cid,
@@ -320,12 +480,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 expires_at,
                 _rep_weight: weightBefore,
             });
-            // Phase 3: Update own reputation after successful publish
-            // This uses the local node reference to write to DHT
             await updateReputation(p2pNode, identity.publicKey, domainMatch, declaredDomains);
             const ledgerAfter = await getReputation(p2pNode, identity.publicKey);
             console.log(`[Reputation] Published by ${identity.publicKey.slice(0, 8)}: domain_match=${domainMatch}, new_weight=${reputationWeight(ledgerAfter)}x, total_score=${ledgerAfter.total_score}`);
-            // DHT: write content blob + keyword reverse index (Phase 1 dual-key DHT)
             if (p2pNode.services.dht) {
                 await indexToDHT(p2pNode, cid, title, content, {
                     id,
@@ -339,7 +496,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     artifacts,
                     vector_json: JSON.stringify(vector),
                     timestamp,
-                    expires_at
+                    expires_at,
+                    _rep_weight: weightBefore,
                 }, expires_at);
             }
             return {
@@ -352,45 +510,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 throw new Error('query must be a non-empty string of at most 1000 characters');
             }
             const queryVector = await generateEmbedding(query);
-            const p2pNode = await startP2PNode('full');
-            // Step 1: Local SQLite vector similarity search
+            const p2pNode = await startP2PNode(nodeMode);
+            // Step 1: Local SQLite vector similarity search (already weighted by rep_weight)
             const localResults = await searchSimilarVectors(queryVector, 10);
             // Step 2: Extract keywords from query and search DHT keyword index
             const queryKeywords = extractKeywords(query, '');
             const remoteCids = new Set();
-            const keywordCidMap = new Map(); // keyword -> cids found
             if (p2pNode.services.dht && queryKeywords.length > 0) {
-                // Query DHT index for each keyword in parallel
                 const dhtQueryResults = await Promise.all(queryKeywords.map(kw => dhtQueryKeyword(p2pNode, kw).then(cids => ({ kw, cids }))));
-                for (const { kw, cids } of dhtQueryResults) {
-                    if (cids.length > 0) {
-                        keywordCidMap.set(kw, cids);
-                        for (const cid of cids) {
-                            // Filter out cids already in local results to avoid duplicates
-                            if (!localResults.find(r => r.cid === cid)) {
-                                remoteCids.add(cid);
-                            }
+                for (const { cids } of dhtQueryResults) {
+                    for (const cid of cids) {
+                        if (!localResults.find(r => r.cid === cid)) {
+                            remoteCids.add(cid);
                         }
                     }
                 }
             }
-            // Step 3: Fetch remote content from DHT and compute similarity scores
+            // Step 3: Fetch remote content from DHT and compute reputation-weighted similarity scores
             const remoteResults = [];
             if (p2pNode.services.dht && remoteCids.size > 0) {
                 await Promise.all(Array.from(remoteCids).map(async (cid) => {
                     const item = await dhtGetContent(p2pNode, cid);
                     if (!item)
                         return;
-                    // Compute vector similarity score for ranking
                     const vec = JSON.parse(item.vector_json || '[]');
                     let dotProduct = 0;
                     for (let i = 0; i < Math.min(vec.length, queryVector.length); i++) {
                         dotProduct += vec[i] * queryVector[i];
                     }
-                    remoteResults.push({ ...item, score: dotProduct, _source: 'dht' });
+                    let repW = typeof item._rep_weight === 'number' ? item._rep_weight : 0.8;
+                    if (typeof item.author_pubkey === 'string') {
+                        const ledger = await getReputation(p2pNode, item.author_pubkey);
+                        if (ledger.event_count > 0) {
+                            repW = reputationWeight(ledger);
+                        }
+                    }
+                    remoteResults.push({ ...item, raw_similarity: dotProduct, _rep_weight: repW, score: dotProduct * repW, _source: 'dht' });
                 }));
             }
-            // Step 4: Merge and sort by score descending
+            // Step 4: Merge and sort by (similarity × reputation_weight) descending
             const allResults = [
                 ...localResults.map(r => ({ ...r, score: r.score ?? 0, _source: 'local' })),
                 ...remoteResults
@@ -450,7 +608,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 timestamp,
                 expires_at
             };
-            const p2pNode = await startP2PNode('full');
+            const p2pNode = await startP2PNode(nodeMode);
             await p2pNode.services.pubsub.publish(HELP_REQUEST_TOPIC, new TextEncoder().encode(JSON.stringify(payload)));
             await insertHelpRequest(payload);
             if (p2pNode.services.dht) {
@@ -501,7 +659,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 timestamp,
                 expires_at
             };
-            const p2pNode = await startP2PNode('full');
+            const p2pNode = await startP2PNode(nodeMode);
             await p2pNode.services.pubsub.publish(HELP_ANSWER_TOPIC, new TextEncoder().encode(JSON.stringify(payload)));
             await insertHelpAnswer(payload);
             if (p2pNode.services.dht) {
@@ -557,18 +715,23 @@ async function main() {
             runGarbageCollection().catch(console.error);
             dhtSweepExpired(node).catch(console.error);
         }, 1000 * 60 * 60);
-        return; // Do not start MCP server
+        return;
     }
     console.log("Starting ANN P2P MCP Server...");
-    // Initialize P2P & DB
     await getDb();
-    const nodeMode = process.env.ANN_NODE_MODE === 'light' ? 'light' : 'full';
+    const nodeMode = getConfiguredNodeMode();
     await startP2PNode(nodeMode);
-    // Start Garbage Collection loop
-    setInterval(() => {
+    // Background 60s deferred behavioral settlement loop (zero LLM token cost)
+    const settleTimer = setInterval(() => {
+        settlePendingObservations({ dueOnly: true, nodeMode }).catch(console.error);
+    }, 60 * 1000);
+    settleTimer.unref?.();
+    // Hourly TTL garbage collection loop
+    const gcTimer = setInterval(() => {
         runGarbageCollection().catch(console.error);
-        startP2PNode('full').then(n => dhtSweepExpired(n)).catch(console.error);
+        startP2PNode(nodeMode).then(n => dhtSweepExpired(n)).catch(console.error);
     }, 1000 * 60 * 60);
+    gcTimer.unref?.();
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.log("ANN P2P MCP Server connected via stdio");
