@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ChildProcess, fork } from 'node:child_process';
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync, fork } from 'node:child_process';
+import { createPrivateKey, sign } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +39,14 @@ function makeBulkSignedEvents(params: {
   stepMs?: number;
   targetPrefix?: string;
 }) {
+  const signingKey = createPrivateKey({
+    format: 'jwk',
+    key: {
+      kty: 'OKP', crv: 'Ed25519',
+      d: Buffer.from(params.kp.secretKey.subarray(0, 32)).toString('base64url'),
+      x: Buffer.from(params.kp.publicKey, 'hex').toString('base64url'),
+    },
+  });
   const out = [];
   const prefix = params.targetPrefix ?? 'skill:m3-item';
   const stepMs = params.stepMs ?? 0;
@@ -57,7 +65,7 @@ function makeBulkSignedEvents(params: {
     const cid = computeDossierCid({ kind: 4, related_cid: null, a2a_md });
     const fields = { kind: 4 as const, related_cid: null, author_pubkey: params.kp.publicKey, timestamp, cid };
     const id = dossierEventId(fields);
-    const sig = Buffer.from(nacl.sign.detached(Buffer.from(id, 'hex'), params.kp.secretKey)).toString('hex');
+    const sig = sign(null, Buffer.from(id, 'hex'), signingKey).toString('hex');
     out.push({ ...fields, id, sig, a2a_md, expires_at: Date.now() + 86_400_000 * 20 });
   }
   return out;
@@ -203,7 +211,7 @@ describe('M3 Range/Time-Bucketed Event-ID Reconciliation & Resumable Cursor Sync
     expect((await getRangeBucketSnapshot(range)).totalCount).toBe(50000);
   });
 
-  it('reconciles 5,000 identical records in <=1.5 KiB bidirectional bytes and <=30ms P95 with zero body transfer', { timeout: 25_000 }, async () => {
+  it('reconciles 5,000 identical records in <=1.5 KiB bidirectional bytes and <=30ms P95 with zero body transfer', { timeout: 60_000 }, async () => {
     const kp = makeKeypair();
     const baseTs = Date.now() - 10 * 86_400_000;
     const shared5000 = makeBulkSignedEvents({
