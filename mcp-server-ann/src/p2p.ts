@@ -41,6 +41,7 @@ import {
   registerSwarmSyncProtocol,
   reseedLocalDossiers,
   SWARM_SYNC_PROTOCOL,
+  SWARM_SYNC_PROTOCOL_V1_1,
 } from './swarm-sync.js';
 import {
   BOOTSTRAP_REGISTRY_TOPIC,
@@ -80,6 +81,7 @@ export interface SwarmNodeOptions {
   enableMicroRelay?: boolean;
   maxConnections?: number;
   syncThrottleMs?: number;
+  enableAutoSync?: boolean;
   attachPubsubHandlers?: boolean;
 }
 
@@ -236,15 +238,17 @@ export async function createSwarmPeerNode(options: SwarmNodeOptions = {}): Promi
   // Trigger throttled RIBLT set reconciliation whenever an ANN v2.2 peer identifies
   const throttleMs = options.syncThrottleMs ?? 10_000;
   let lastSyncAt = 0;
-  created.addEventListener?.('peer:identify', (evt: any) => {
-    const detail = evt?.detail;
-    const protocols: string[] = detail?.protocols ?? [];
-    if (!protocols.includes(SWARM_SYNC_PROTOCOL)) return;
-    const now = Date.now();
-    if (now - lastSyncAt < throttleMs) return;
-    lastSyncAt = now;
-    void reconcileWithPeer(created, detail.peerId, verifyToolDossierEnvelope).catch(() => {});
-  });
+  if (options.enableAutoSync !== false) {
+    created.addEventListener?.('peer:identify', (evt: any) => {
+      const detail = evt?.detail;
+      const protocols: string[] = detail?.protocols ?? [];
+      if (!protocols.includes(SWARM_SYNC_PROTOCOL_V1_1) && !protocols.includes(SWARM_SYNC_PROTOCOL)) return;
+      const now = Date.now();
+      if (now - lastSyncAt < throttleMs) return;
+      lastSyncAt = now;
+      void reconcileWithPeer(created, detail.peerId, verifyToolDossierEnvelope).catch(() => {});
+    });
+  }
 
   // Re-seed existing local SQLite dossiers & run periodic 5-minute watercooler RIBLT neighbor healing
   void reseedLocalDossiers(created).catch(() => {});
@@ -327,15 +331,30 @@ export function computeDossierCid(params: {
   return generateCID(canonical);
 }
 
+export const MAX_DOSSIER_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days upper bound
+
+export function clampDossierExpiresAt(timestamp: number, expiresAt: number): number {
+  return Math.min(expiresAt, timestamp + MAX_DOSSIER_TTL_MS);
+}
+
 export async function verifyToolDossierEnvelope(payload: any): Promise<{
   valid: boolean;
   doc?: A2ADossierDoc;
+  effectiveExpiresAt?: number;
 }> {
   if (!payload || typeof payload !== 'object') return { valid: false };
   if (payload.kind !== 4 && payload.kind !== 5) return { valid: false };
   if (typeof payload.a2a_md !== 'string' || typeof payload.cid !== 'string') return { valid: false };
   if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string') return { valid: false };
-  if (typeof payload.timestamp !== 'number' || typeof payload.expires_at !== 'number') return { valid: false };
+  if (
+    typeof payload.timestamp !== 'number' ||
+    !Number.isFinite(payload.timestamp) ||
+    typeof payload.expires_at !== 'number' ||
+    !Number.isFinite(payload.expires_at) ||
+    payload.expires_at <= payload.timestamp
+  ) {
+    return { valid: false };
+  }
 
   const expectedCid = computeDossierCid({
     a2a_md: payload.a2a_md,
@@ -362,7 +381,11 @@ export async function verifyToolDossierEnvelope(payload: any): Promise<{
     const doc = parseA2AMd(payload.a2a_md);
     if ((payload.kind === 4) !== (doc.ev === 'DOSSIER') ||
         (payload.related_cid ?? null) !== (doc.ref ?? null)) return { valid: false };
-    return { valid: true, doc };
+    return {
+      valid: true,
+      doc,
+      effectiveExpiresAt: clampDossierExpiresAt(payload.timestamp, payload.expires_at),
+    };
   } catch {
     return { valid: false };
   }
@@ -422,9 +445,9 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
       const msg = new TextDecoder().decode(evt.detail.data);
       try {
         const payload = JSON.parse(msg);
-        const { valid, doc } = await verifyToolDossierEnvelope(payload);
-        if (!valid || !doc) {
-          console.warn(`[P2P] Tool dossier verification failed for cid=${payload?.cid ?? 'unknown'}, dropping.`);
+        const { valid, doc, effectiveExpiresAt } = await verifyToolDossierEnvelope(payload);
+        if (!valid || !doc || !effectiveExpiresAt || effectiveExpiresAt <= Date.now()) {
+          console.warn(`[P2P] Tool dossier verification failed or expired for cid=${payload?.cid ?? 'unknown'}, dropping.`);
           return;
         }
         const ledger = await getReputation(nodeInstance, payload.author_pubkey);
@@ -450,7 +473,7 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
             signature: payload.sig,
             rep_weight: weight,
             timestamp: payload.timestamp,
-            expires_at: payload.expires_at,
+            expires_at: effectiveExpiresAt,
           },
           { localAuthorPubkey: localIdentity.publicKey }
         );
@@ -540,7 +563,7 @@ export async function announceBootstrapNodeIfConfigured(nodeInstance: Libp2p<any
     multiaddrs,
     identity,
     capabilities: ['bootstrap', 'dht', 'gossip', 'swarm-sync', 'relay-v2'],
-    protocolVersion: process.env.npm_package_version || '2.1.2',
+    protocolVersion: process.env.npm_package_version || '2.2.0',
   });
 
   cacheBootstrapAnnouncement(announcement);
@@ -690,7 +713,7 @@ function buildCapabilityCard(identity: ReturnType<typeof loadOrGenerateIdentity>
     pubkey: identity.publicKey,
     domains: getCapabilityDomains(),
     model: process.env.ANN_CAPABILITY_MODEL || 'unknown',
-    version: '2.1.2',
+    version: '2.2.0',
   };
 }
 

@@ -5,7 +5,7 @@ import { captureFileSnapshot, computeIBS, computeSnapshotSurvival, } from './ibs
 import { getLatestPendingObservation, getPendingObservations, getToolRetentionStats, insertPublishedCid, insertStagedObservation, insertToolDossier, listToolDossiersByIntent, listToolDossiersByTarget, commitSettlement, dossierEventId, findObservationReceipt, getDb, } from './db.js';
 import { loadOrGenerateIdentity } from './identity.js';
 import { computeDossierCid, contentMatchesDeclaredDomain, dhtIndexToolDossier, dhtQueryToolDossiers, dhtQueryToolsByIntent, getReputation, reputationWeight, startP2PNode, TOOL_DOSSIER_TOPIC, updateReputation, verifyToolDossierEnvelope, } from './p2p.js';
-import { pullDossiersFromSwarm } from './swarm-sync.js';
+import { pullDossiersFromSwarm, pullDossiersFromSwarmDetailed } from './swarm-sync.js';
 import { validateOutboundText } from './privacy.js';
 const PROCESS_SESSION_KEY = process.env.ANN_SESSION_ID || crypto.randomBytes(6).toString('hex');
 const VALID_OUTCOMES = new Set([
@@ -65,6 +65,15 @@ export function normalizeDirectivesInput(raw) {
         }
     }
     return entries;
+}
+export function hasMeasuredTelemetry(raw) {
+    if (!raw || typeof raw !== 'object')
+        return false;
+    const ok1 = typeof raw.ok1 === 'number' && Number.isFinite(raw.ok1);
+    const lat = typeof raw.lat_ms === 'number' && Number.isFinite(raw.lat_ms) && raw.lat_ms > 0;
+    const ctx = typeof raw.ctx_tok === 'number' && Number.isFinite(raw.ctx_tok) && raw.ctx_tok > 0;
+    const retries = typeof raw.retries === 'number' && Number.isFinite(raw.retries) && raw.retries > 0;
+    return ok1 || lat || ctx || retries;
 }
 export function normalizeTelemetryInput(raw) {
     const obj = raw && typeof raw === 'object' ? raw : {};
@@ -174,15 +183,16 @@ export async function publishSignedToolEvent(params) {
  * Gather and deduplicate local + Swarm Provider direct peer pulls + DHT fallback records for a baseTarget.
  * Any newly verified peer dossiers are automatically cached & re-seeded locally (BitTorrent swarm effect).
  */
-export async function collectTargetRecords(baseTarget, nodeMode) {
+export async function collectTargetRecordsWithStatus(baseTarget, nodeMode, callerEnv) {
     const p2pNode = await startP2PNode(nodeMode ?? getConfiguredNodeMode());
     const localAuthorPubkey = loadOrGenerateIdentity().publicKey;
     // 1. Pull directly from online Swarm Seeders + query legacy DHT fallback in parallel
-    const [swarmPulled, remoteDhtItems] = await Promise.all([
-        pullDossiersFromSwarm(p2pNode, { baseTarget }, verifyToolDossierEnvelope).catch(() => []),
+    const [pullResult, remoteDhtItems] = await Promise.all([
+        pullDossiersFromSwarmDetailed(p2pNode, { baseTarget }, verifyToolDossierEnvelope, { callerEnv }).catch(() => null),
         dhtQueryToolDossiers(p2pNode, baseTarget).catch(() => []),
     ]);
-    const localRows = await listToolDossiersByTarget(baseTarget, 64);
+    const swarmPulled = pullResult?.accepted ?? [];
+    const localRows = await listToolDossiersByTarget(baseTarget, 256);
     const byEvent = new Map();
     for (const row of localRows) {
         try {
@@ -241,7 +251,11 @@ export async function collectTargetRecords(baseTarget, nodeMode) {
             }, { localAuthorPubkey });
         }
     }
-    return Array.from(byEvent.values());
+    return { records: Array.from(byEvent.values()), pullResult };
+}
+export async function collectTargetRecords(baseTarget, nodeMode) {
+    const { records } = await collectTargetRecordsWithStatus(baseTarget, nodeMode);
+    return records;
 }
 /**
  * Settle a single staged observation row:
@@ -262,7 +276,7 @@ export async function settleObservationRow(row, feedbackOverride, options) {
     const surv = mergedFeedback.surv !== undefined && mergedFeedback.surv !== null
         ? mergedFeedback.surv
         : liveSurvival;
-    if (!Object.keys(observedTelemetry).length && !Object.keys(mergedFeedback).length && surv === null) {
+    if (!hasMeasuredTelemetry(observedTelemetry) && !Object.keys(mergedFeedback).length && surv === null) {
         await commitSettlement({ id: row.observation_id, score: null, evict: 0, cid: null,
             priorCount: 0, publication: null, timestamp: Date.now() });
         return { observation_id: row.observation_id, ibs: null, verdict: 'INSUFFICIENT_EVIDENCE',
@@ -449,8 +463,8 @@ export async function settlePendingObservations(options) {
  * Pre-selection backcheck by specific target(s) OR open candidate discovery by job intent.
  */
 export async function checkToolDossier(args, nodeMode) {
-    // Opportunistically settle due background observations
-    await settlePendingObservations({ dueOnly: true, nodeMode }).catch(() => { });
+    // Opportunistically settle due background observations without blocking interactive query latency
+    void settlePendingObservations({ dueOnly: true, nodeMode }).catch(() => { });
     const queryIntent = args.intent ? normalizeIntentTag(args.intent) : undefined;
     const callerEnv = normalizeEnv(args.env).raw;
     const targets = [];
@@ -501,14 +515,21 @@ export async function checkToolDossier(args, nodeMode) {
     }
     const syntheses = [];
     for (const baseTarget of targets) {
-        const records = await collectTargetRecords(baseTarget, nodeMode);
+        const { records, pullResult } = await collectTargetRecordsWithStatus(baseTarget, nodeMode, callerEnv);
         const synth = synthesizeDossiers({
             baseTarget,
             records,
             callerEnv,
             queryIntent,
         });
-        syntheses.push(synth.markdown);
+        if (pullResult && !pullResult.complete) {
+            const deferred = pullResult.continuation?.remaining_event_ids.length ?? 0;
+            const reason = pullResult.partial_reason ?? 'budget_exhausted';
+            syntheses.push(`${synth.markdown}\n!PARTIAL_QUERY reason=${reason} verified=${pullResult.stats.events_verified} deferred=${deferred}`);
+        }
+        else {
+            syntheses.push(synth.markdown);
+        }
     }
     return syntheses.join('\n\n');
 }

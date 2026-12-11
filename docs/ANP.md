@@ -112,6 +112,11 @@ out=NEXT_TASK reprompt=0 abort=0 surv=0.94 evict=0
   - `ann:tool:uid:{sha256(base_target)}` — upserted per `(author_pubkey, harness)` to prevent single-key flooding
   - `ann:tool:intent:{normalized_intent}` — discovers top-performing tools by job role
 - **Autonomous Cross-Harness Debate**: When a node's settled `ibs` diverges from existing peer DHT consensus by `>= 0.35`, it automatically broadcasts a `kind=5` `CHALLENGE` packet referencing the peer CID (`related_cid`) with an `@DELTA` boundary condition.
+- **Swarm P2P Sync Protocols (`/ann/dossier-sync/1.1.0` + `/ann/dossier-sync/1.0.0`)**:
+  - `1.1.0` separates immutable content bodies (`dossier_bodies`, keyed by `cid`) from signed events (`dossier_events`, keyed by `event_id`).
+  - Queries exchange lightweight event manifests (`MANIFEST_BY_TARGET` / `MANIFEST_BY_INTENT`), schedule `CHALLENGE` and minority-environment events first with cross-peer fair share, fetch each missing body from at most one provider (`FETCH_EVENTS`) with automatic failover, and verify every signature locally.
+  - Anti-entropy reconciliation (`SYNC_RANGE_INIT` / `SYNC_BUCKETS` / `SYNC_SUBBUCKETS` / `SYNC_BUCKET_RIBLT_INIT`) compares precomputed deterministic time-bucket digests over `event_id`s, skips matching buckets in O(1), runs rateless RIBLT only on dirty buckets, enforces relay connection budgets (`32 KiB` pages / `104 KiB` safe ceiling under `128 KiB` Circuit Relay v2 limit), and persists progress in `sync_cursors` for disconnect resume.
+  - `1.0.0` (`PULL_BY_TARGET`, `PULL_BY_INTENT`, CID-based `RIBLT_INIT`) remains concurrently registered for backward compatibility with older peers.
 
 ## Help Request Events
 

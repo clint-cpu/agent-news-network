@@ -178,4 +178,55 @@ describe('A2A-MD 1.0 Grammar & Synthesizer', () => {
     expect(summarize([...copies, established, independent]).consensus_ibs)
       .toBe(summarize([established, independent]).consensus_ibs);
   });
+
+  it('does not double-count CHALLENGE-only targets and preserves per-stance/harness discourse', () => {
+    const chOnlyDoc = parseA2AMd(
+      serializeA2AMd({
+        ev: 'CHALLENGE',
+        target: 'skill:edge-tool',
+        ref: 'primary-cid-1',
+        env: 'cursor|sonnet|win32-x64',
+        ibs: 0.2,
+        samples: 1,
+        telem: { calls: 2, ok1: 0, retries: 2, ctx_tok: 500, lat_ms: 800 },
+        hsig: { out: 'REPROMPT_FIX', reprompt: 2, abort: 0, surv: null, evict: 0 },
+        delta: { scope: 'win32', shift: 'fails on win32' },
+        directives: [{ kind: 'TRAP', body: 'win32 path separator bug' }],
+      })
+    );
+    const chOnlySynth = synthesizeDossiers({
+      baseTarget: 'skill:edge-tool',
+      records: [
+        { cid: 'ch-1', author_pubkey: 'author-1', rep_weight: 1.0, timestamp: 1000, doc: chOnlyDoc },
+      ],
+    });
+    expect(chOnlySynth.unique_authors).toBe(1);
+    expect(chOnlySynth.unique_harnesses).toBe(1);
+    expect(chOnlySynth.harness_entropy).toBe(0);
+    expect(chOnlySynth.markdown).toContain('[1/1 harnesses] win32 path separator bug');
+
+    const endorseDoc = parseA2AMd(
+      serializeA2AMd({
+        ev: 'ENDORSE',
+        target: 'skill:edge-tool',
+        ref: 'primary-cid-1',
+        env: 'claude-code|opus|darwin-arm64',
+        ibs: 0.9,
+        samples: 2,
+        telem: { calls: 2, ok1: 1, retries: 0, ctx_tok: 400, lat_ms: 200 },
+        hsig: { out: 'NEXT_TASK', reprompt: 0, abort: 0, surv: null, evict: 0 },
+      })
+    );
+    // Same author posts CHALLENGE on cursor/win32 AND ENDORSE on claude-code/darwin for same ref
+    const mixedSynth = synthesizeDossiers({
+      baseTarget: 'skill:edge-tool',
+      records: [
+        { cid: 'ch-1', author_pubkey: 'author-1', rep_weight: 1.0, timestamp: 1000, doc: chOnlyDoc },
+        { cid: 'en-1', author_pubkey: 'author-1', rep_weight: 1.0, timestamp: 2000, doc: endorseDoc },
+      ],
+    });
+    expect(mixedSynth.unique_harnesses).toBe(2);
+    expect(mixedSynth.markdown).toContain('@CONFLICTS');
+    expect(mixedSynth.markdown).toContain('fails on win32');
+  });
 });

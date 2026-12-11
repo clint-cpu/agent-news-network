@@ -16,6 +16,22 @@
 
 本地 Node 22 构建通过，70 项单测、覆盖率运行及 8 项端到端检查通过。分支覆盖率 66.42%，行覆盖率 79.08%。依赖审计报告 0 项已知漏洞，npm 打包预检通过。下一阶段是 M2 清单与按需拉取。
 
+## P0 收口及 M2–M4 实现与核验（2026-12-11）
+
+已完成 P0 残余收口以及 M2、M3、M4 全部交付项，版本号同步至 `2.2.0`：
+
+- **P0 收口**：`pullDossiersFromSwarmDetailed` 优先直连已建立的网格邻居并并行重叠 DHT `findProviders`（消除无 DHT server 时的 2.5s 串行阻塞），新增查询级条数/字节预算、完整性状态（`!PARTIAL_QUERY` 与续传信息）、跨节点公平配额及 `CHALLENGE`/稀有环境优先调度；统一 `INSUFFICIENT_EVIDENCE` 实测遥测口径（拒绝仅传 `{ calls: 1 }` 合成高分广播）；在 `verifyToolDossierEnvelope` 与 GossipSub/Swarm 入库层要求 `expires_at` 有限并钳制上限为 `timestamp + 30d`；旧表迁移校验签名与数量并补齐 `dossier_events(author_pubkey)` 与 `(timestamp, event_id)` 索引；修复 `a2a-md.ts` 纯 `CHALLENGE` 重复计权与讨论去重键覆盖问题；入库改为单事务批写（`insertToolDossiersBatch`）。
+- **M2（`/ann/dossier-sync/1.1.0`）**：新增 `MANIFEST_BY_TARGET` / `MANIFEST_BY_INTENT`（含小结果内联快速路径）、`FETCH_EVENTS` 单源按需正文拉取与故障转移、已知正文新签名零正文重传，以及受限中继连接识别（`32 KiB` 分页 / `104 KiB` 连接安全上限，预留 `128 KiB` 中继额度余量）。同一节点并行保留 `/ann/dossier-sync/1.0.0` 实现混合版本互通。
+- **M3（分桶 `event_id` 对账与断线恢复）**：在 `src/sync-buckets.ts` 实现按天确定性分桶与 >512 条 16 路十六进制前缀子分桶，使用按变更版本失效的内存摘要缓存；在 `/ann/dossier-sync/1.1.0` 新增 `SYNC_RANGE_INIT`、`SYNC_BUCKETS`、`SYNC_SUBBUCKETS`、`SYNC_BUCKET_IDS`、`SYNC_BUCKET_RIBLT_INIT`、`PUSH_EVENTS`，对脏桶按 `event_id` 无上限解码并绑定 `sync_cursors` 持久化游标，支持中继 128 KiB 轮换重连、半途断线续传、迟到旧时间戳失效与保留窗口下界。
+- **M4（早停评分实验）**：在 `src/early-stop.ts` 实现默认关闭（`EARLY_STOP_ENABLED_DEFAULT = false`）的保守区间 `[S/(W+R), (S+R)/(W+R)]` 判定器与离线对照套件，强制所有清单收齐且 `CHALLENGE`、异构环境、陷阱指令验完后方可早停。
+
+**实测核验数据**：
+- **4 节点 64 重叠 + 4 Windows 异议**：live MCP E2E 下行由 `205,660 B`（v1.0）降至 `61,356 B`（v1.1，**-70.2%**，超过 ≥65% 目标），4/4 异议全部召回；7 次冷缓存回环基准测得 `61,016 B`（**-69.8%**）、**P50 = 204 ms / P95 = 206 ms**（≤250 ms 目标）；热缓存 **P50 = 3 ms / P95 = 4 ms**。
+- **4 节点 60 重叠 + 各 4 独有（76 条）**：预算充足全部取回 76/76，含慢节点异议；收紧预算（8 条）返回 `partial_reason=budget_exhausted`、续传列表并优先验证 `CHALLENGE` 与少数环境。
+- **5,000 条一致记录**：预计算桶摘要下双向应用层流量 **≤ 1.5 KiB**、10 次稳态同步 **P95 ≤ 30 ms**、零正文重传。
+- **200 条同时间戳双向差异（模拟 128 KiB 中继 / 32 KiB 分页）**：自动轮换重连并全部验证入库（200/200，0 静默丢弃）；半途断线保留游标并续传清零；迟到旧事件与保留窗口下界均通过。
+- **质量门禁**：Node 22 构建通过，21 个测试文件 / 82 项单测全过（行覆盖率 79.3%，分支 64.44%），9/9 live E2E 通过，性能基准通过，`npm audit` 0 漏洞，`npm pack --dry-run` 通过（`agent-news-network@2.2.0`，71.7 kB）。
+
 ## M0　固定基线与修正证据归属
 
 在 `settlement.ts` 和 `db.ts` 返回可回查的完整观察 ID，明确处理找不到的 ID，按会话查隐式反馈。将跨进程稳定的会话标识与单次运行区分，覆盖重启和多个客户端共享 SQLite。独立统计累计样本数与近期留存窗口。无真实反馈或遥测的首条观察标记证据不足，避免默认输入触发高分广播。

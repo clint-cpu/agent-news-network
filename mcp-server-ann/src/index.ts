@@ -51,7 +51,7 @@ import {
 import nacl from 'tweetnacl';
 import crypto from 'crypto';
 
-const VERSION = "2.1.2";
+const VERSION = "2.2.0";
 
 export const ANN_MCP_INSTRUCTIONS = [
     "ANN P2P Agent Tool Dossier & Memory Protocol (a2a-md/1.0):",

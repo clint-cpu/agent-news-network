@@ -26,7 +26,7 @@ import { loadOrGenerateIdentity } from './identity.js';
 import { loadOrGeneratePeerPrivateKey } from './peer-identity.js';
 import { resolveBootstrapNodes } from './bootstrap-nodes.js';
 import { attachPeerMeshListeners, shuffleArray } from './peer-mesh.js';
-import { announceDossierSeed, reconcileWithPeer, registerSwarmSyncProtocol, reseedLocalDossiers, SWARM_SYNC_PROTOCOL, } from './swarm-sync.js';
+import { announceDossierSeed, reconcileWithPeer, registerSwarmSyncProtocol, reseedLocalDossiers, SWARM_SYNC_PROTOCOL, SWARM_SYNC_PROTOCOL_V1_1, } from './swarm-sync.js';
 import { BOOTSTRAP_REGISTRY_TOPIC, buildBootstrapAnnouncement, cacheBootstrapAnnouncement, putBootstrapAnnouncementToDHT, searchBootstrapAnnouncements, verifyBootstrapAnnouncement, } from './bootstrap-registry.js';
 import { normalizeEnv, normalizeIntentTag, normalizeTargetUid, parseA2AMd, } from './a2a-md.js';
 import nacl from 'tweetnacl';
@@ -159,17 +159,19 @@ export async function createSwarmPeerNode(options = {}) {
     // Trigger throttled RIBLT set reconciliation whenever an ANN v2.2 peer identifies
     const throttleMs = options.syncThrottleMs ?? 10_000;
     let lastSyncAt = 0;
-    created.addEventListener?.('peer:identify', (evt) => {
-        const detail = evt?.detail;
-        const protocols = detail?.protocols ?? [];
-        if (!protocols.includes(SWARM_SYNC_PROTOCOL))
-            return;
-        const now = Date.now();
-        if (now - lastSyncAt < throttleMs)
-            return;
-        lastSyncAt = now;
-        void reconcileWithPeer(created, detail.peerId, verifyToolDossierEnvelope).catch(() => { });
-    });
+    if (options.enableAutoSync !== false) {
+        created.addEventListener?.('peer:identify', (evt) => {
+            const detail = evt?.detail;
+            const protocols = detail?.protocols ?? [];
+            if (!protocols.includes(SWARM_SYNC_PROTOCOL_V1_1) && !protocols.includes(SWARM_SYNC_PROTOCOL))
+                return;
+            const now = Date.now();
+            if (now - lastSyncAt < throttleMs)
+                return;
+            lastSyncAt = now;
+            void reconcileWithPeer(created, detail.peerId, verifyToolDossierEnvelope).catch(() => { });
+        });
+    }
     // Re-seed existing local SQLite dossiers & run periodic 5-minute watercooler RIBLT neighbor healing
     void reseedLocalDossiers(created).catch(() => { });
     let syncTimer = null;
@@ -239,6 +241,10 @@ export function computeDossierCid(params) {
     }), 'utf-8');
     return generateCID(canonical);
 }
+export const MAX_DOSSIER_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days upper bound
+export function clampDossierExpiresAt(timestamp, expiresAt) {
+    return Math.min(expiresAt, timestamp + MAX_DOSSIER_TTL_MS);
+}
 export async function verifyToolDossierEnvelope(payload) {
     if (!payload || typeof payload !== 'object')
         return { valid: false };
@@ -248,8 +254,13 @@ export async function verifyToolDossierEnvelope(payload) {
         return { valid: false };
     if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string')
         return { valid: false };
-    if (typeof payload.timestamp !== 'number' || typeof payload.expires_at !== 'number')
+    if (typeof payload.timestamp !== 'number' ||
+        !Number.isFinite(payload.timestamp) ||
+        typeof payload.expires_at !== 'number' ||
+        !Number.isFinite(payload.expires_at) ||
+        payload.expires_at <= payload.timestamp) {
         return { valid: false };
+    }
     const expectedCid = computeDossierCid({
         a2a_md: payload.a2a_md,
         kind: payload.kind,
@@ -274,7 +285,11 @@ export async function verifyToolDossierEnvelope(payload) {
         if ((payload.kind === 4) !== (doc.ev === 'DOSSIER') ||
             (payload.related_cid ?? null) !== (doc.ref ?? null))
             return { valid: false };
-        return { valid: true, doc };
+        return {
+            valid: true,
+            doc,
+            effectiveExpiresAt: clampDossierExpiresAt(payload.timestamp, payload.expires_at),
+        };
     }
     catch {
         return { valid: false };
@@ -341,9 +356,9 @@ export async function setupPubsubHandlers(nodeInstance, mode) {
             const msg = new TextDecoder().decode(evt.detail.data);
             try {
                 const payload = JSON.parse(msg);
-                const { valid, doc } = await verifyToolDossierEnvelope(payload);
-                if (!valid || !doc) {
-                    console.warn(`[P2P] Tool dossier verification failed for cid=${payload?.cid ?? 'unknown'}, dropping.`);
+                const { valid, doc, effectiveExpiresAt } = await verifyToolDossierEnvelope(payload);
+                if (!valid || !doc || !effectiveExpiresAt || effectiveExpiresAt <= Date.now()) {
+                    console.warn(`[P2P] Tool dossier verification failed or expired for cid=${payload?.cid ?? 'unknown'}, dropping.`);
                     return;
                 }
                 const ledger = await getReputation(nodeInstance, payload.author_pubkey);
@@ -368,7 +383,7 @@ export async function setupPubsubHandlers(nodeInstance, mode) {
                     signature: payload.sig,
                     rep_weight: weight,
                     timestamp: payload.timestamp,
-                    expires_at: payload.expires_at,
+                    expires_at: effectiveExpiresAt,
                 }, { localAuthorPubkey: localIdentity.publicKey });
                 // Join the BitTorrent-style seeder swarm for this verified dossier
                 void announceDossierSeed(nodeInstance, doc);
@@ -446,7 +461,7 @@ export async function announceBootstrapNodeIfConfigured(nodeInstance) {
         multiaddrs,
         identity,
         capabilities: ['bootstrap', 'dht', 'gossip', 'swarm-sync', 'relay-v2'],
-        protocolVersion: process.env.npm_package_version || '2.1.2',
+        protocolVersion: process.env.npm_package_version || '2.2.0',
     });
     cacheBootstrapAnnouncement(announcement);
     await putBootstrapAnnouncementToDHT(nodeInstance, announcement);
@@ -566,7 +581,7 @@ function buildCapabilityCard(identity) {
         pubkey: identity.publicKey,
         domains: getCapabilityDomains(),
         model: process.env.ANN_CAPABILITY_MODEL || 'unknown',
-        version: '2.1.2',
+        version: '2.2.0',
     };
 }
 // ─── Phase 1: DHT Keyword Index ──────────────────────────────────────────────

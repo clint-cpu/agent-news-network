@@ -50,7 +50,7 @@ import {
   updateReputation,
   verifyToolDossierEnvelope,
 } from './p2p.js';
-import { pullDossiersFromSwarm } from './swarm-sync.js';
+import { pullDossiersFromSwarm, pullDossiersFromSwarmDetailed, SwarmPullResult } from './swarm-sync.js';
 import { validateOutboundText } from './privacy.js';
 
 const PROCESS_SESSION_KEY =
@@ -110,6 +110,15 @@ export function normalizeDirectivesInput(raw: unknown): DirectiveEntry[] {
     }
   }
   return entries;
+}
+
+export function hasMeasuredTelemetry(raw: any): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const ok1 = typeof raw.ok1 === 'number' && Number.isFinite(raw.ok1);
+  const lat = typeof raw.lat_ms === 'number' && Number.isFinite(raw.lat_ms) && raw.lat_ms > 0;
+  const ctx = typeof raw.ctx_tok === 'number' && Number.isFinite(raw.ctx_tok) && raw.ctx_tok > 0;
+  const retries = typeof raw.retries === 'number' && Number.isFinite(raw.retries) && raw.retries > 0;
+  return ok1 || lat || ctx || retries;
 }
 
 export function normalizeTelemetryInput(raw: any): TelemetryMetrics {
@@ -242,20 +251,24 @@ export async function publishSignedToolEvent(params: {
  * Gather and deduplicate local + Swarm Provider direct peer pulls + DHT fallback records for a baseTarget.
  * Any newly verified peer dossiers are automatically cached & re-seeded locally (BitTorrent swarm effect).
  */
-export async function collectTargetRecords(
+export async function collectTargetRecordsWithStatus(
   baseTarget: string,
-  nodeMode?: NodeMode
-): Promise<SignedDossierRecord[]> {
+  nodeMode?: NodeMode,
+  callerEnv?: string
+): Promise<{ records: SignedDossierRecord[]; pullResult: SwarmPullResult | null }> {
   const p2pNode = await startP2PNode(nodeMode ?? getConfiguredNodeMode());
   const localAuthorPubkey = loadOrGenerateIdentity().publicKey;
 
   // 1. Pull directly from online Swarm Seeders + query legacy DHT fallback in parallel
-  const [swarmPulled, remoteDhtItems] = await Promise.all([
-    pullDossiersFromSwarm(p2pNode, { baseTarget }, verifyToolDossierEnvelope).catch(() => []),
+  const [pullResult, remoteDhtItems] = await Promise.all([
+    pullDossiersFromSwarmDetailed(p2pNode, { baseTarget }, verifyToolDossierEnvelope, { callerEnv }).catch(
+      () => null
+    ),
     dhtQueryToolDossiers(p2pNode, baseTarget).catch(() => []),
   ]);
+  const swarmPulled = pullResult?.accepted ?? [];
 
-  const localRows = await listToolDossiersByTarget(baseTarget, 64);
+  const localRows = await listToolDossiersByTarget(baseTarget, 256);
   const byEvent = new Map<string, SignedDossierRecord>();
 
   for (const row of localRows) {
@@ -319,7 +332,15 @@ export async function collectTargetRecords(
     }
   }
 
-  return Array.from(byEvent.values());
+  return { records: Array.from(byEvent.values()), pullResult };
+}
+
+export async function collectTargetRecords(
+  baseTarget: string,
+  nodeMode?: NodeMode
+): Promise<SignedDossierRecord[]> {
+  const { records } = await collectTargetRecordsWithStatus(baseTarget, nodeMode);
+  return records;
 }
 
 /**
@@ -355,7 +376,7 @@ export async function settleObservationRow(
       ? mergedFeedback.surv
       : liveSurvival;
 
-  if (!Object.keys(observedTelemetry).length && !Object.keys(mergedFeedback).length && surv === null) {
+  if (!hasMeasuredTelemetry(observedTelemetry) && !Object.keys(mergedFeedback).length && surv === null) {
     await commitSettlement({ id: row.observation_id, score: null, evict: 0, cid: null,
       priorCount: 0, publication: null, timestamp: Date.now() });
     return { observation_id: row.observation_id, ibs: null, verdict: 'INSUFFICIENT_EVIDENCE',
@@ -577,8 +598,8 @@ export async function checkToolDossier(
   },
   nodeMode?: NodeMode
 ): Promise<string> {
-  // Opportunistically settle due background observations
-  await settlePendingObservations({ dueOnly: true, nodeMode }).catch(() => {});
+  // Opportunistically settle due background observations without blocking interactive query latency
+  void settlePendingObservations({ dueOnly: true, nodeMode }).catch(() => {});
 
   const queryIntent = args.intent ? normalizeIntentTag(args.intent) : undefined;
   const callerEnv = normalizeEnv(args.env).raw;
@@ -635,14 +656,22 @@ export async function checkToolDossier(
 
   const syntheses: string[] = [];
   for (const baseTarget of targets) {
-    const records = await collectTargetRecords(baseTarget, nodeMode);
+    const { records, pullResult } = await collectTargetRecordsWithStatus(baseTarget, nodeMode, callerEnv);
     const synth = synthesizeDossiers({
       baseTarget,
       records,
       callerEnv,
       queryIntent,
     });
-    syntheses.push(synth.markdown);
+    if (pullResult && !pullResult.complete) {
+      const deferred = pullResult.continuation?.remaining_event_ids.length ?? 0;
+      const reason = pullResult.partial_reason ?? 'budget_exhausted';
+      syntheses.push(
+        `${synth.markdown}\n!PARTIAL_QUERY reason=${reason} verified=${pullResult.stats.events_verified} deferred=${deferred}`
+      );
+    } else {
+      syntheses.push(synth.markdown);
+    }
   }
 
   return syntheses.join('\n\n');

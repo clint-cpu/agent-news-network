@@ -62,9 +62,36 @@ it('rolls back an incomplete migration and preserves both signers after restart,
   for (const envelope of envelopes) expect((await verifyToolDossierEnvelope(envelope)).valid).toBe(true);
   const db = await getDb();
   expect((await db.get('SELECT COUNT(*) AS n FROM dossier_bodies')).n).toBe(1);
+  // Verify author and timestamp+event_id indexes exist (M1 & M3)
+  const indexes = (await db.all("SELECT name FROM sqlite_master WHERE type='index'")).map((r: any) => r.name);
+  expect(indexes).toContain('dossier_events_author');
+  expect(indexes).toContain('dossier_events_ts_id');
   await pruneExternalDossierCache(original.author_pubkey, 0);
   expect((await getToolDossierEnvelopesByTarget(original.target)).map(e => e.sig)).toEqual([original.signature]);
   await db.run('UPDATE dossier_events SET expires_at=0');
   await runGarbageCollection();
   expect((await db.get('SELECT COUNT(*) AS n FROM dossier_bodies')).n).toBe(0);
+});
+
+it('rejects non-finite expires_at and clamps forged oversized expires_at to 30 days', async () => {
+  const row = signedRow();
+  const baseEnv = {
+    id: dossierEventId(row),
+    sig: row.signature,
+    cid: row.cid,
+    kind: row.kind,
+    a2a_md: row.a2a_md,
+    related_cid: row.related_cid,
+    author_pubkey: row.author_pubkey,
+    timestamp: row.timestamp,
+    expires_at: Number.NaN,
+  };
+  expect((await verifyToolDossierEnvelope(baseEnv)).valid).toBe(false);
+  expect((await verifyToolDossierEnvelope({ ...baseEnv, expires_at: Number.POSITIVE_INFINITY })).valid).toBe(false);
+  expect((await verifyToolDossierEnvelope({ ...baseEnv, expires_at: row.timestamp - 10 })).valid).toBe(false);
+
+  const forgedFarFuture = row.timestamp + 1000 * 60 * 60 * 24 * 3650; // 10 years
+  const checked = await verifyToolDossierEnvelope({ ...baseEnv, expires_at: forgedFarFuture });
+  expect(checked.valid).toBe(true);
+  expect(checked.effectiveExpiresAt).toBe(row.timestamp + 30 * 24 * 60 * 60 * 1000);
 });

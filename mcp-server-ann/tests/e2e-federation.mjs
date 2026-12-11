@@ -46,7 +46,7 @@ function createFixtures() {
   return { target, common, conflicts };
 }
 
-async function runMcpClient({ identityDir, dbPath }) {
+async function runMcpClient({ identityDir, dbPath, protocolMode = "v1.0", lagMs = 150 }) {
   const { target, common, conflicts } = createFixtures();
   const peers = [];
   const joins = [];
@@ -55,7 +55,7 @@ async function runMcpClient({ identityDir, dbPath }) {
   const timeout = aborted(AbortSignal.timeout(45_000));
   try {
     const addresses = await Promise.all(Array.from({ length: 4 }, async (_, i) => {
-      const peerDir = join(identityDir, `peer-${i}`);
+      const peerDir = join(identityDir, `peer-${protocolMode}-${i}`);
       const child = fork(join(__dirname, "dossier-provider.mjs"), [], {
         env: { ...process.env, ANN_IDENTITY_DIR: peerDir, ANN_DB_PATH: join(peerDir, "ledger.sqlite") },
         stdio: ["ignore", "ignore", "inherit", "ipc"],
@@ -69,7 +69,12 @@ async function runMcpClient({ identityDir, dbPath }) {
         if (msg.connected) onConnect();
         if (msg.responseBytes) responseSizes.push(msg.responseBytes);
       });
-      child.send({ envelopes: i === 3 ? [...common.slice(0, 60), ...conflicts] : common, lag: i === 3 ? 150 : 0 });
+      child.send({
+        protocolMode,
+        measureBytes: protocolMode !== "v1.0",
+        envelopes: i === 3 ? [...common.slice(0, 60), ...conflicts] : common,
+        lag: i === 3 ? lagMs : 0,
+      });
       return address;
     }).map(p => Promise.race([p, timeout])));
     await client.connect(new StdioClientTransport({
@@ -89,13 +94,16 @@ async function runMcpClient({ identityDir, dbPath }) {
     assert(!result.isError, JSON.stringify(result.content));
     const report = result.content.map(c => c.text).join("\n");
     const recalled = conflicts.filter((_, i) => report.includes(`windows-regression-${i}`)).length;
-    assert.equal(responseSizes.length, 4);
-    console.log(`Fixture: ${recalled}/4 conflicts, ${responseSizes.reduce((a,b) => a+b, 0)} response bytes, ${Math.round(performance.now()-start)} ms`);
+    const totalBytes = responseSizes.reduce((a, b) => a + b, 0);
+    const elapsedMs = Math.round(performance.now() - start);
+    assert(responseSizes.length >= 4, `Expected >=4 peer responses, got ${responseSizes.length}`);
+    console.log(`Fixture [${protocolMode}]: ${recalled}/4 conflicts, ${totalBytes} response bytes, ${elapsedMs} ms`);
     assert(report.includes("@CONFLICTS"));
     for (let i = 0; i < 4; i++) assert(report.includes(`windows-regression-${i}`), report);
     process.env.ANN_DB_PATH = dbPath;
     const db = await getDb();
     assert.equal((await db.get("SELECT COUNT(*) AS n FROM dossier_events")).n, 68);
+    return { totalBytes, elapsedMs };
   } finally {
     await closeDb();
     await client.close();
@@ -191,9 +199,15 @@ async function main() {
     }
     pass("CLI doctor works");
 
-    // Step 2: Start MCP server and list tools
-    await runMcpClient({ identityDir, dbPath });
-    pass("Live MCP tool list and four-peer minority conflict recall");
+    // Step 2: Start MCP server and verify both legacy v1.0 compatibility AND v1.1 M2 byte reduction
+    const v10Metrics = await runMcpClient({ identityDir, dbPath, protocolMode: "v1.0", lagMs: 150 });
+    pass("Live MCP tool list and four-peer v1.0 minority conflict recall");
+
+    const v11DbPath = join(tmpBase, "ledger-v11.sqlite");
+    const v11Metrics = await runMcpClient({ identityDir, dbPath: v11DbPath, protocolMode: "v1.1", lagMs: 0 });
+    const reductionPct = Math.round((1 - v11Metrics.totalBytes / v10Metrics.totalBytes) * 1000) / 10;
+    assert(reductionPct >= 65, `Expected >=65% byte reduction on v1.1, got ${reductionPct}% (${v11Metrics.totalBytes} vs ${v10Metrics.totalBytes})`);
+    pass(`Live MCP four-peer v1.1 manifest sync (${reductionPct}% downlink reduction, ${v11Metrics.elapsedMs} ms)`);
 
     const observeOut = await runCli(
       [

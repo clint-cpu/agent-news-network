@@ -1,12 +1,22 @@
 import sqlite3 from 'sqlite3';
 import { open, Database } from 'sqlite';
 import crypto from 'crypto';
+import nacl from 'tweetnacl';
 import path from 'path';
 import os from 'os';
 import fs from 'fs';
 
 let db: Database | null = null;
 let openedDbPath: string | null = null;
+let dossierMutationVersion = 0;
+
+export function getDossierMutationVersion(): number {
+  return dossierMutationVersion;
+}
+
+export function bumpDossierMutationVersion(): void {
+  dossierMutationVersion += 1;
+}
 
 export function resolveDbPath(): string {
   const configured = process.env.ANN_DB_PATH;
@@ -24,6 +34,7 @@ export async function closeDb(): Promise<void> {
     db = null;
     openedDbPath = null;
   }
+  bumpDossierMutationVersion();
 }
 
 export async function getDb(): Promise<Database> {
@@ -174,6 +185,34 @@ export function dossierEventId(row: {
   ])).digest('hex');
 }
 
+function verifyLegacyDossierRow(row: any): boolean {
+  if (!row || typeof row !== 'object') return false;
+  if (typeof row.cid !== 'string' || typeof row.a2a_md !== 'string') return false;
+  if (typeof row.author_pubkey !== 'string' || typeof row.signature !== 'string') return false;
+  if (row.kind !== 4 && row.kind !== 5) return false;
+  if (typeof row.timestamp !== 'number' || !Number.isFinite(row.timestamp)) return false;
+  if (typeof row.expires_at !== 'number' || !Number.isFinite(row.expires_at)) return false;
+  const expectedCid = crypto
+    .createHash('sha256')
+    .update(Buffer.from(JSON.stringify({
+      a2a_md: row.a2a_md,
+      kind: row.kind,
+      related_cid: row.related_cid ?? null,
+    }), 'utf-8'))
+    .digest('hex');
+  if (expectedCid !== row.cid) return false;
+  try {
+    const idHex = dossierEventId(row);
+    return nacl.sign.detached.verify(
+      Buffer.from(idHex, 'hex'),
+      Buffer.from(row.signature, 'hex'),
+      Buffer.from(row.author_pubkey, 'hex')
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function migrateDossierLedger(db: Database): Promise<void> {
   await db.exec('BEGIN IMMEDIATE');
   try {
@@ -192,7 +231,9 @@ async function migrateDossierLedger(db: Database): Promise<void> {
           timestamp INTEGER NOT NULL, expires_at INTEGER NOT NULL
         );
         CREATE INDEX dossier_events_cid ON dossier_events(cid);
+        CREATE INDEX dossier_events_author ON dossier_events(author_pubkey);
         CREATE INDEX dossier_events_expiry ON dossier_events(expires_at);
+        CREATE INDEX dossier_events_ts_id ON dossier_events(timestamp, event_id);
         CREATE INDEX dossier_target ON dossier_bodies(base_target);
         CREATE TABLE tool_sample_counts (base_target TEXT PRIMARY KEY, total INTEGER NOT NULL);
         INSERT INTO tool_sample_counts SELECT base_target, COUNT(*) FROM staged_observations
@@ -211,12 +252,26 @@ async function migrateDossierLedger(db: Database): Promise<void> {
       `);
       const legacy = await db.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_dossiers'");
       if (legacy) {
-        await db.exec(`INSERT INTO dossier_bodies
-          SELECT cid,kind,ev,target,base_target,env,harness,verdict,ibs,samples,intents_json,a2a_md,related_cid
-          FROM tool_dossiers`);
-        for (const row of await db.all('SELECT cid,kind,related_cid,author_pubkey,signature,rep_weight,timestamp,expires_at FROM tool_dossiers')) {
-          await db.run('INSERT INTO dossier_events VALUES (?,?,?,?,?,?,?)',
-            dossierEventId(row), row.cid, row.author_pubkey, row.signature, row.rep_weight, row.timestamp, row.expires_at);
+        const legacyRows = await db.all(
+          'SELECT cid,kind,ev,target,base_target,env,harness,verdict,ibs,samples,intents_json,a2a_md,related_cid,author_pubkey,signature,rep_weight,timestamp,expires_at FROM tool_dossiers'
+        );
+        for (const row of legacyRows) {
+          if (!verifyLegacyDossierRow(row)) {
+            throw new Error(`Legacy tool_dossiers row failed signature/CID verification for cid=${String(row?.cid ?? 'unknown')}`);
+          }
+          await db.run(
+            `INSERT INTO dossier_bodies VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cid) DO NOTHING`,
+            row.cid, row.kind, row.ev, row.target, row.base_target, row.env, row.harness,
+            row.verdict, row.ibs, row.samples, row.intents_json, row.a2a_md, row.related_cid ?? null
+          );
+          await db.run(
+            'INSERT INTO dossier_events VALUES (?,?,?,?,?,?,?)',
+            dossierEventId(row), row.cid, row.author_pubkey, row.signature, row.rep_weight, row.timestamp, row.expires_at
+          );
+        }
+        const migratedCount = (await db.get('SELECT COUNT(*) AS n FROM dossier_events'))?.n ?? 0;
+        if (migratedCount !== legacyRows.length) {
+          throw new Error(`Legacy migration count mismatch: expected ${legacyRows.length}, migrated ${migratedCount}`);
         }
         await db.exec('DROP TABLE tool_dossiers');
       }
@@ -236,6 +291,18 @@ async function migrateDossierLedger(db: Database): Promise<void> {
         END;
       `);
     }
+    // Ensure indexes and resumable sync cursor storage exist on already-migrated ledgers as well
+    await db.exec(`
+      CREATE INDEX IF NOT EXISTS dossier_events_author ON dossier_events(author_pubkey);
+      CREATE INDEX IF NOT EXISTS dossier_events_ts_id ON dossier_events(timestamp, event_id);
+      CREATE TABLE IF NOT EXISTS sync_cursors (
+        peer_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        cursor_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (peer_id, scope_key)
+      );
+    `);
     await db.exec('COMMIT');
   } catch (error) {
     await db.exec('ROLLBACK');
@@ -285,7 +352,10 @@ export async function runGarbageCollection() {
   const deletedChunks = await database.run(`DELETE FROM local_chunks WHERE expires_at < ?`, now);
   await database.run(`DELETE FROM help_requests WHERE expires_at < ?`, now);
   await database.run(`DELETE FROM help_answers WHERE expires_at < ?`, now);
-  await database.run(`DELETE FROM dossier_events WHERE expires_at < ?`, now);
+  const deletedDossiers = await database.run(`DELETE FROM dossier_events WHERE expires_at < ?`, now);
+  if (deletedDossiers.changes && deletedDossiers.changes > 0) {
+    bumpDossierMutationVersion();
+  }
   await database.run(
     `DELETE FROM staged_observations WHERE status = 'settled' AND publish_json IS NULL AND created_at < ?`,
     sixtyDaysAgo
@@ -475,7 +545,62 @@ export async function insertToolDossier(
   );
 
   // Enforce bounded LRU cache for foreign peer dossiers while preserving 100% of self-authored dossiers
+  bumpDossierMutationVersion();
   if (options?.localAuthorPubkey && row.author_pubkey !== options.localAuthorPubkey) {
+    const cap = options.maxExternalCache ?? MAX_EXTERNAL_CACHED_DOSSIERS;
+    await pruneExternalDossierCache(options.localAuthorPubkey, cap);
+  }
+}
+
+export async function insertToolDossiersBatch(
+  rows: ToolDossierRow[],
+  options?: { localAuthorPubkey?: string; maxExternalCache?: number }
+): Promise<void> {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const database = await getDb();
+  let hasForeign = false;
+  await database.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      if (options?.localAuthorPubkey && row.author_pubkey !== options.localAuthorPubkey) {
+        hasForeign = true;
+      }
+      await database.run(
+        `INSERT INTO tool_dossiers (
+          event_id, cid, kind, ev, target, base_target, env, harness, verdict, ibs, samples,
+          intents_json, a2a_md, related_cid, author_pubkey, signature, rep_weight, timestamp, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          dossierEventId(row),
+          row.cid,
+          row.kind,
+          row.ev,
+          row.target,
+          row.base_target,
+          row.env,
+          row.harness,
+          row.verdict,
+          row.ibs,
+          row.samples,
+          JSON.stringify(row.intents ?? []),
+          row.a2a_md,
+          row.related_cid ?? null,
+          row.author_pubkey,
+          row.signature,
+          row.rep_weight ?? 1.0,
+          row.timestamp,
+          row.expires_at,
+        ]
+      );
+    }
+    await database.exec('COMMIT');
+  } catch (err) {
+    await database.exec('ROLLBACK');
+    throw err;
+  }
+
+  bumpDossierMutationVersion();
+  if (hasForeign && options?.localAuthorPubkey) {
     const cap = options.maxExternalCache ?? MAX_EXTERNAL_CACHED_DOSSIERS;
     await pruneExternalDossierCache(options.localAuthorPubkey, cap);
   }
@@ -492,6 +617,9 @@ export async function pruneExternalDossierCache(
       ORDER BY rep_weight DESC, timestamp DESC, event_id LIMIT -1 OFFSET ?
     )`, localAuthorPubkey, maxExternal
   );
+  if (res.changes && res.changes > 0) {
+    bumpDossierMutationVersion();
+  }
   return res.changes ?? 0;
 }
 
@@ -543,6 +671,227 @@ export async function getToolDossierEnvelopesByTarget(baseTarget: string, limit 
 export async function getToolDossierEnvelopesByIntent(intentTag: string, limit = 32): Promise<any[]> {
   const rows = await listToolDossiersByIntent(intentTag, limit);
   return rows.map(rowToSignedEnvelope);
+}
+
+// ─── ANP v2.2 M2/M3: Manifest, On-Demand Event/Body Fetch & Range Sync ────────
+
+export interface DossierManifestRow {
+  event_id: string;
+  cid: string;
+  size_bytes: number;
+  ev: string;
+  env: string;
+  timestamp: number;
+}
+
+export interface CompactSignedEventRow {
+  event_id: string;
+  cid: string;
+  kind: 4 | 5;
+  related_cid: string | null;
+  author_pubkey: string;
+  signature: string;
+  timestamp: number;
+  expires_at: number;
+}
+
+export async function getKnownDossierEventIds(eventIds: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (!Array.isArray(eventIds) || eventIds.length === 0) return found;
+  const database = await getDb();
+  const unique = Array.from(new Set(eventIds));
+  const now = Date.now();
+  for (let i = 0; i < unique.length; i += 250) {
+    const chunk = unique.slice(i, i + 250);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await database.all(
+      `SELECT event_id FROM dossier_events WHERE event_id IN (${placeholders}) AND expires_at > ?`,
+      [...chunk, now]
+    );
+    for (const r of rows) found.add(String(r.event_id));
+  }
+  return found;
+}
+
+export async function getDossierBodiesByCids(cids: string[]): Promise<Map<string, string>> {
+  const bodies = new Map<string, string>();
+  if (!Array.isArray(cids) || cids.length === 0) return bodies;
+  const database = await getDb();
+  const unique = Array.from(new Set(cids));
+  for (let i = 0; i < unique.length; i += 250) {
+    const chunk = unique.slice(i, i + 250);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await database.all(
+      `SELECT cid, a2a_md FROM dossier_bodies WHERE cid IN (${placeholders})`,
+      chunk
+    );
+    for (const r of rows) bodies.set(String(r.cid), String(r.a2a_md));
+  }
+  return bodies;
+}
+
+export async function listDossierManifestByTarget(
+  baseTarget: string,
+  options?: { offset?: number; limit?: number }
+): Promise<{ entries: DossierManifestRow[]; hasMore: boolean; nextOffset: number }> {
+  const database = await getDb();
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  const limit = Math.max(1, Math.min(256, Math.floor(options?.limit ?? 64)));
+  const rows = await database.all(
+    `SELECT e.event_id, e.cid, LENGTH(CAST(b.a2a_md AS BLOB)) AS size_bytes, b.ev, b.env, e.timestamp
+     FROM dossier_events e JOIN dossier_bodies b USING(cid)
+     WHERE b.base_target = ? AND e.expires_at > ?
+     ORDER BY (b.ev='CHALLENGE') DESC, e.timestamp DESC, e.event_id ASC
+     LIMIT ? OFFSET ?`,
+    baseTarget,
+    Date.now(),
+    limit + 1,
+    offset
+  );
+  const hasMore = rows.length > limit;
+  const entries: DossierManifestRow[] = rows.slice(0, limit).map((r) => ({
+    event_id: String(r.event_id),
+    cid: String(r.cid),
+    size_bytes: Number(r.size_bytes) || 0,
+    ev: String(r.ev),
+    env: String(r.env),
+    timestamp: Number(r.timestamp),
+  }));
+  return { entries, hasMore, nextOffset: offset + entries.length };
+}
+
+export async function listDossierManifestByIntent(
+  intentTag: string,
+  options?: { offset?: number; limit?: number }
+): Promise<{ entries: DossierManifestRow[]; hasMore: boolean; nextOffset: number }> {
+  const database = await getDb();
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  const limit = Math.max(1, Math.min(256, Math.floor(options?.limit ?? 64)));
+  const rows = await database.all(
+    `SELECT e.event_id, e.cid, LENGTH(CAST(b.a2a_md AS BLOB)) AS size_bytes, b.ev, b.env, b.intents_json, e.timestamp
+     FROM dossier_events e JOIN dossier_bodies b USING(cid)
+     WHERE e.expires_at > ?
+     ORDER BY (b.ev='CHALLENGE') DESC, e.timestamp DESC, e.event_id ASC
+     LIMIT 500`,
+    Date.now()
+  );
+  const matched = rows.filter((r) => {
+    try {
+      const intents: string[] = JSON.parse(r.intents_json || '[]');
+      return intents.includes(intentTag);
+    } catch {
+      return false;
+    }
+  });
+  const sliced = matched.slice(offset, offset + limit);
+  return {
+    entries: sliced.map((r) => ({
+      event_id: String(r.event_id),
+      cid: String(r.cid),
+      size_bytes: Number(r.size_bytes) || 0,
+      ev: String(r.ev),
+      env: String(r.env),
+      timestamp: Number(r.timestamp),
+    })),
+    hasMore: offset + sliced.length < matched.length,
+    nextOffset: offset + sliced.length,
+  };
+}
+
+export async function getDossierEventsByIds(eventIds: string[]): Promise<CompactSignedEventRow[]> {
+  if (!Array.isArray(eventIds) || eventIds.length === 0) return [];
+  const database = await getDb();
+  const unique = Array.from(new Set(eventIds));
+  const now = Date.now();
+  const out: CompactSignedEventRow[] = [];
+  for (let i = 0; i < unique.length; i += 250) {
+    const chunk = unique.slice(i, i + 250);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await database.all(
+      `SELECT e.event_id, e.cid, b.kind, b.related_cid, e.author_pubkey, e.signature, e.timestamp, e.expires_at
+       FROM dossier_events e JOIN dossier_bodies b USING(cid)
+       WHERE e.event_id IN (${placeholders}) AND e.expires_at > ?
+       ORDER BY e.timestamp ASC, e.event_id ASC`,
+      [...chunk, now]
+    );
+    for (const r of rows) {
+      out.push({
+        event_id: String(r.event_id),
+        cid: String(r.cid),
+        kind: Number(r.kind) as 4 | 5,
+        related_cid: r.related_cid ? String(r.related_cid) : null,
+        author_pubkey: String(r.author_pubkey),
+        signature: String(r.signature),
+        timestamp: Number(r.timestamp),
+        expires_at: Number(r.expires_at),
+      });
+    }
+  }
+  return out;
+}
+
+export async function listActiveDossierEventsInRange(options?: {
+  minTimestamp?: number;
+  maxTimestamp?: number;
+  limit?: number;
+}): Promise<Array<{ event_id: string; cid: string; timestamp: number }>> {
+  const database = await getDb();
+  const now = Date.now();
+  const minTs = options?.minTimestamp ?? 0;
+  const maxTs = options?.maxTimestamp ?? Number.MAX_SAFE_INTEGER;
+  const limit = Math.max(1, Math.min(50_000, Math.floor(options?.limit ?? 20_000)));
+  const rows = await database.all(
+    `SELECT event_id, cid, timestamp FROM dossier_events
+     WHERE expires_at > ? AND timestamp >= ? AND timestamp <= ?
+     ORDER BY timestamp ASC, event_id ASC
+     LIMIT ?`,
+    now,
+    minTs,
+    maxTs,
+    limit
+  );
+  return rows.map((r) => ({
+    event_id: String(r.event_id),
+    cid: String(r.cid),
+    timestamp: Number(r.timestamp),
+  }));
+}
+
+export async function getSyncCursor<T = any>(peerId: string, scopeKey: string): Promise<T | null> {
+  const database = await getDb();
+  const row = await database.get(
+    `SELECT cursor_json FROM sync_cursors WHERE peer_id = ? AND scope_key = ?`,
+    peerId,
+    scopeKey
+  );
+  if (!row) return null;
+  try {
+    return JSON.parse(String(row.cursor_json)) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveSyncCursor(peerId: string, scopeKey: string, cursor: unknown): Promise<void> {
+  const database = await getDb();
+  await database.run(
+    `INSERT INTO sync_cursors (peer_id, scope_key, cursor_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(peer_id, scope_key) DO UPDATE SET cursor_json = excluded.cursor_json, updated_at = excluded.updated_at`,
+    peerId,
+    scopeKey,
+    JSON.stringify(cursor),
+    Date.now()
+  );
+}
+
+export async function deleteSyncCursor(peerId: string, scopeKey: string): Promise<void> {
+  const database = await getDb();
+  await database.run(
+    `DELETE FROM sync_cursors WHERE peer_id = ? AND scope_key = ?`,
+    peerId,
+    scopeKey
+  );
 }
 
 export async function listDistinctSeededTargetsAndIntents(limit = 256): Promise<{

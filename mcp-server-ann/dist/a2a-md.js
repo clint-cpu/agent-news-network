@@ -333,10 +333,11 @@ export function synthesizeDossiers(params) {
     const discourse = new Map();
     for (const rec of params.records) {
         const primary = rec.doc.ev === 'DOSSIER';
+        const envHarness = normalizeEnv(rec.doc.env).harness;
         const records = primary ? latestByAuthorHarness : discourse;
         const key = primary
-            ? JSON.stringify([rec.author_pubkey, normalizeEnv(rec.doc.env).harness])
-            : JSON.stringify([rec.author_pubkey, rec.doc.ref]);
+            ? JSON.stringify([rec.author_pubkey, envHarness])
+            : JSON.stringify([rec.author_pubkey, rec.doc.ev, envHarness, rec.doc.ref ?? rec.cid]);
         const previous = records.get(key);
         if (!previous || rec.timestamp > previous.timestamp ||
             (rec.timestamp === previous.timestamp && rec.cid > previous.cid)) {
@@ -349,8 +350,9 @@ export function synthesizeDossiers(params) {
     const primaryByCid = new Map();
     for (const rec of latestByAuthorHarness.values()) {
         const old = primaryByCid.get(rec.cid);
-        if (!old || (rec.rep_weight ?? 0.8) > (old.rep_weight ?? 0.8) ||
-            (rec.rep_weight === old.rep_weight && rec.author_pubkey < old.author_pubkey)) {
+        const rw = rec.rep_weight ?? 0.8;
+        const ow = old ? (old.rep_weight ?? 0.8) : -1;
+        if (!old || rw > ow || (rw === ow && rec.author_pubkey < old.author_pubkey)) {
             primaryByCid.set(rec.cid, rec);
         }
     }
@@ -456,23 +458,26 @@ export function synthesizeDossiers(params) {
         }
     }
     // Incorporate directives & boundary warnings from CHALLENGE replies
-    for (const ch of challenges) {
-        const envParsed = normalizeEnv(ch.doc.env);
-        authorSet.add(ch.author_pubkey);
-        harnessCounts.set(envParsed.harness, (harnessCounts.get(envParsed.harness) || 0) + 1);
-        for (const d of ch.doc.directives) {
-            const normKey = `${d.kind}:${d.body.toLowerCase().slice(0, 96)}`;
-            const existing = dirHarnesses.get(normKey);
-            if (existing) {
-                existing.harnesses.add(envParsed.harness);
-                existing.weight += 0.9;
-            }
-            else {
-                dirHarnesses.set(normKey, {
-                    entry: d,
-                    harnesses: new Set([envParsed.harness]),
-                    weight: 0.9,
-                });
+    // (Skip when deduped is empty because challenges were already processed as pool above)
+    if (deduped.length > 0) {
+        for (const ch of challenges) {
+            const envParsed = normalizeEnv(ch.doc.env);
+            authorSet.add(ch.author_pubkey);
+            harnessCounts.set(envParsed.harness, (harnessCounts.get(envParsed.harness) || 0) + 1);
+            for (const d of ch.doc.directives) {
+                const normKey = `${d.kind}:${d.body.toLowerCase().slice(0, 96)}`;
+                const existing = dirHarnesses.get(normKey);
+                if (existing) {
+                    existing.harnesses.add(envParsed.harness);
+                    existing.weight += 0.9;
+                }
+                else {
+                    dirHarnesses.set(normKey, {
+                        entry: d,
+                        harnesses: new Set([envParsed.harness]),
+                        weight: 0.9,
+                    });
+                }
             }
         }
     }

@@ -10,7 +10,7 @@ During the MCP `initialize` handshake, the server supplies `instructions` guidin
 
 ### `check_tool_dossier`
 
-Queries local SQLite and P2P DHT (`ann:tool:uid:*` / `ann:tool:intent:*`) and synthesizes peer `a2a-md/1.0` dossiers into a compact `SYNTHESIS` routing brief (`@ROUTING`, `@CONFLICTS`, `@MUST_APPLY_DIRS`), weighted by reputation, evidence density, and cross-harness Shannon diversity entropy.
+Queries local SQLite, Swarm P2P seeders (`/ann/dossier-sync/1.1.0` manifest + on-demand deduplicated body fetch, with automatic `/ann/dossier-sync/1.0.0` fallback), and legacy DHT fallback (`ann:tool:uid:*` / `ann:tool:intent:*`), then synthesizes peer `a2a-md/1.0` dossiers into a compact `SYNTHESIS` routing brief (`@ROUTING`, `@CONFLICTS`, `@MUST_APPLY_DIRS`), weighted by reputation, evidence density, and cross-harness Shannon diversity entropy. When a query hits a resource budget or peer timeout, appends `!PARTIAL_QUERY` completeness metadata.
 
 ### `log_tool_observation`
 
@@ -169,8 +169,8 @@ On startup (`main()`):
 
 Passed to `startP2PNode(mode)`:
 
-- `'full'` (default): listens on websocket, runs Kademlia DHT, participates in all Phase 1–4 features
-- `'light'`: no listening port, GossipSub only, no DHT access
+- `'full'` (default): listens on dual-stack TCP/WebSocket + `/p2p-circuit`, runs Kademlia DHT server mode, micro-relay, and serves Swarm Sync `/ann/dossier-sync/1.1.0` + `1.0.0`
+- `'light'` / `'stealth'`: no listening port; dials peers for GossipSub, Swarm Sync pulls, and runs Kademlia DHT in `clientMode` for direct remote lookups
 
 ## Phase 3: Reputation in Search
 

@@ -113,7 +113,7 @@ describe('Zero-Touch Behavioral Settlement & Cross-Harness Auto-Debate', () => {
     const node = await startP2PNode();
     vi.mocked(node.services.pubsub.publish).mockRejectedValueOnce(new Error('temporarily offline'));
     const target = 'skill:offline';
-    await expect(logToolObservation({ target, telemetry: { calls: 1 }, settle_now: true }))
+    await expect(logToolObservation({ target, telemetry: { calls: 1, lat_ms: 50 }, settle_now: true }))
       .rejects.toThrow('temporarily offline');
     const db = await getDb();
     const pending = await db.get("SELECT settled_cid, publish_json FROM staged_observations WHERE status='settled'");
@@ -131,10 +131,11 @@ describe('Zero-Touch Behavioral Settlement & Cross-Harness Auto-Debate', () => {
     process.env.ANN_DB_PATH = path.join(agentADir, 'ledger.sqlite');
     const target = 'skill:counter';
     expect(await logToolObservation({ target, settle_now: true })).toContain('INSUFFICIENT_EVIDENCE');
+    expect(await logToolObservation({ target, telemetry: { calls: 1 }, settle_now: true })).toContain('INSUFFICIENT_EVIDENCE');
     expect((await getToolRetentionStats(target)).total_samples).toBe(0);
     expect(publishedMessages).toHaveLength(0);
     for (let i = 1; i <= 61; i++) {
-      const receipt = await logToolObservation({ target, telemetry: { calls: 1 }, settle_now: true });
+      const receipt = await logToolObservation({ target, telemetry: { calls: 1, lat_ms: 40 }, settle_now: true });
       if (i === 60) expect(receipt).toContain('net=DOSSIER');
       if (i === 61) expect(receipt).toContain('net=NONE');
     }

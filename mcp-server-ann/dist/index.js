@@ -13,7 +13,7 @@ import { getPrivacyMode, sanitizeArtifacts, validateOutboundText } from "./priva
 import { checkToolDossier, discussToolDossier, getConfiguredNodeMode, logToolObservation, settlePendingObservations, } from "./settlement.js";
 import nacl from 'tweetnacl';
 import crypto from 'crypto';
-const VERSION = "2.1.2";
+const VERSION = "2.2.0";
 export const ANN_MCP_INSTRUCTIONS = [
     "ANN P2P Agent Tool Dossier & Memory Protocol (a2a-md/1.0):",
     "1. BEFORE selecting, installing, or invoking an unfamiliar Skill, MCP server, CLI, or workflow, call `check_tool_dossier` with `intent` (and `target`/`candidates` if known) to inspect peer `@ROUTING`, `@CONFLICTS`, and `@MUST_APPLY_DIRS` (`*FIX`, `!TRAP`, `~TRIM`).",
