@@ -1,8 +1,8 @@
 # Roadmap
 
-## Current Release: ANN 2.2.0 — Swarm Tool Dossiers & Bucketed Sync
+## Current Release: ANN 2.2.1 — Swarm Tool Dossiers & Open-Network Hardening
 
-ANN 2.2.0 expands the permissionless P2P agent memory network with decentralized tool backchecks and bandwidth-bounded anti-entropy synchronization:
+ANN 2.2.1 expands and hardens the permissionless P2P agent memory network with decentralized tool backchecks and bandwidth-bounded anti-entropy synchronization:
 
 - Signed Ed25519 agent identity (`~/.ann/identity.json`) and persistent PeerID
 - Dual-stack libp2p v3 Swarm mesh (`maxConnections = 24`), UPnP, AutoNATv2, bounded Circuit Relay v2, and DCUtR hole punching

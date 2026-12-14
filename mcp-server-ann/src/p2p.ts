@@ -561,7 +561,7 @@ export async function announceBootstrapNodeIfConfigured(nodeInstance: Libp2p<any
     multiaddrs,
     identity,
     capabilities: ['bootstrap', 'dht', 'gossip', 'swarm-sync', 'relay-v2'],
-    protocolVersion: process.env.npm_package_version || '2.2.0',
+    protocolVersion: process.env.npm_package_version || '2.2.1',
   });
 
   cacheBootstrapAnnouncement(announcement);
@@ -711,7 +711,7 @@ function buildCapabilityCard(identity: ReturnType<typeof loadOrGenerateIdentity>
     pubkey: identity.publicKey,
     domains: getCapabilityDomains(),
     model: process.env.ANN_CAPABILITY_MODEL || 'unknown',
-    version: '2.2.0',
+    version: '2.2.1',
   };
 }
 

@@ -36,7 +36,7 @@ npm adduser
 npm publish --access public
 ```
 
-To publish through GitHub Actions, add an npm automation token as the repository secret `NPM_TOKEN`, then publish a GitHub Release. The `Publish to NPM` workflow runs on release publication.
+To publish through GitHub Actions, ensure an npm automation token is set as the repository secret `NPM_TOKEN`, then push a `v*` tag (e.g., `git tag -a v2.2.1 -m "v2.2.1" && git push origin v2.2.1`) or publish a GitHub Release. The `Publish to NPM` workflow runs tests, publishes the package to npm if not yet published, and creates the GitHub Release automatically on tag push.
 
 ## GitHub Release
 

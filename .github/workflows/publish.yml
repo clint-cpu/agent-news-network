@@ -1,12 +1,17 @@
 name: Publish to NPM
 
 on:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: ./mcp-server-ann
@@ -18,6 +23,7 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
       - run: npm ci
       - run: npm run build
+      - run: npm test
       - name: Publish to npm if version not yet published
         run: |
           PKG_VERSION=$(node -p "require('./package.json').version")
@@ -28,3 +34,14 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Create GitHub Release on tag push if not yet created
+        if: github.ref_type == 'tag'
+        working-directory: .
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "GitHub Release ${GITHUB_REF_NAME} already exists; skipping."
+          else
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
