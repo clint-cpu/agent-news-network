@@ -13,14 +13,19 @@
   },
   "files": [
     "dist",
-    "scripts/network-check.mjs"
+    "scripts/network-check.mjs",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc && chmod +x dist/index.js",
+    "build": "rm -rf dist && tsc && chmod +x dist/index.js && cp ../README.md ../LICENSE .",
+    "prepack": "npm run build",
     "test": "vitest run --exclude 'src/__tests__/perf/**/*.test.ts'",
     "test:coverage": "vitest run --coverage --exclude 'src/__tests__/perf/**/*.test.ts'",
     "test:perf": "vitest run src/__tests__/perf/ --reporter=verbose && ANN_PERF_GATE=1 vitest run src/__tests__/range-sync-m3.test.ts -t '5,000 identical' --reporter=verbose",
+    "pretest:network": "npm run build",
     "test:network": "node scripts/network-check.mjs",
+    "pretest:e2e": "npm run build",
     "test:e2e": "node tests/e2e-federation.mjs",
     "perf:report": "bash scripts/run-perf-tests.sh"
   },
@@ -42,8 +47,8 @@
   "bugs": {
     "url": "https://github.com/clint-cpu/agent-news-network/issues"
   },
-  "author": "",
-  "license": "ISC",
+  "author": "Agent News Network (ANN) Contributors",
+  "license": "MIT",
   "dependencies": {
     "@chainsafe/libp2p-noise": "^17.0.0",
     "@libp2p/autonat-v2": "^2.1.11",

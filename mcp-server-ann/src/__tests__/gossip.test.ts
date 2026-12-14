@@ -3,6 +3,9 @@ import nacl from 'tweetnacl';
 import crypto from 'crypto';
 import {
   verifyEnvelopeSignature,
+  verifyGlobalIndexEnvelope,
+  MAX_DOSSIER_TTL_MS,
+  MAX_CLOCK_SKEW_MS,
   extractKeywords,
 } from '../p2p.js';
 
@@ -86,5 +89,55 @@ describe('Gossip Message', () => {
     const decoded = JSON.parse(new TextDecoder().decode(encoded));
 
     expect(decoded).toEqual(payload);
+  });
+
+  it('clamps oversized inbound TTL and rejects future-dated or malformed global index broadcasts', async () => {
+    const now = Date.now();
+    const cid = 'cid-valid-knowledge';
+    const id = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([0, identity.publicKey, now, 1, cid, null]))
+      .digest('hex');
+    const sig = Buffer.from(
+      nacl.sign.detached(Buffer.from(id, 'hex'), Buffer.from(identity.privateKey, 'hex'))
+    ).toString('hex');
+
+    const baseEnvelope = {
+      id,
+      sig,
+      cid,
+      title: 'Fix libp2p stream reset',
+      author_pubkey: identity.publicKey,
+      kind: 1,
+      status: 'resolved',
+      related_cid: null,
+      artifacts: [],
+      vector_json: JSON.stringify([0.25, 0.5, 0.75]),
+      timestamp: now,
+      expires_at: now + 365 * 24 * 60 * 60 * 1000, // 1 year claimed
+    };
+
+    const checked = await verifyGlobalIndexEnvelope(baseEnvelope, now);
+    expect(checked.valid).toBe(true);
+    expect(checked.effectiveExpiresAt).toBe(now + MAX_DOSSIER_TTL_MS);
+
+    // Reject far-future timestamp attempting to bypass TTL clamp
+    const futureTs = now + MAX_CLOCK_SKEW_MS + 60_000;
+    const futureId = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([0, identity.publicKey, futureTs, 1, cid, null]))
+      .digest('hex');
+    const futureSig = Buffer.from(
+      nacl.sign.detached(Buffer.from(futureId, 'hex'), Buffer.from(identity.privateKey, 'hex'))
+    ).toString('hex');
+    const futureChecked = await verifyGlobalIndexEnvelope(
+      { ...baseEnvelope, id: futureId, sig: futureSig, timestamp: futureTs, expires_at: futureTs + 60_000 },
+      now
+    );
+    expect(futureChecked.valid).toBe(false);
+
+    // Reject invalid vector_json
+    const badVec = await verifyGlobalIndexEnvelope({ ...baseEnvelope, vector_json: '{"not":"array"}' }, now);
+    expect(badVec.valid).toBe(false);
   });
 });

@@ -40,10 +40,11 @@ Clients reject announcements when:
 
 - the shape is invalid
 - the signature does not verify
+- `issuedAt` is more than 10 minutes in the future or `expiresAt` exceeds `2 × BOOTSTRAP_ANNOUNCEMENT_TTL_MS`
 - the announcement is expired
-- no usable `/p2p/` multiaddr is present
+- no usable `/p2p/<peerId>` multiaddr matching the announced `peerId` is present
 
-Valid announcements are cached locally and may be republished to DHT by full nodes.
+Valid announcements are cached locally (bounded to 64 entries and 8 multiaddrs per node) and may be republished to DHT by full nodes.
 
 ## Running a Bootstrap Node
 

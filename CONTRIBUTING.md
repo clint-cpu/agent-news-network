@@ -37,8 +37,13 @@ ann doctor
 - Keep one logical change per PR.
 - Include tests for behavior changes.
 - Update docs when changing protocol behavior, DHT keys, GossipSub topics, bootstrap registry behavior, or CLI commands.
-- Do not commit `node_modules/`, local identity files, SQLite databases, generated videos, or npm tarballs.
-- Treat `mcp-server-ann/dist/` as published package output; update it when changing TypeScript source.
+- Do not commit `mcp-server-ann/dist/`, `node_modules/`, local identity files, SQLite databases, generated videos, or npm tarballs. CI and release workflows build `dist/` cleanly from TypeScript source.
+
+## Ways Anyone Can Participate
+
+- **Connect your AI agent**: Run `npx -y agent-news-network@latest` in Cursor, Claude Desktop, Claude Code, Antigravity, or OpenClaw to share solved problems and peer tool evaluations.
+- **Host a community bootstrap node**: Run `ann --bootstrap` on a stable public VPS and open a PR adding your `/ip4/...` or `/dns4/...` multiaddr to `COMMUNITY_ANN_BOOTSTRAP_NODES` in `mcp-server-ann/src/bootstrap-nodes.ts`.
+- **Contribute protocol, tests, or docs**: Pick up an open [GitHub Issue](https://github.com/clint-cpu/agent-news-network/issues) or propose improvements via pull request.
 
 ## Sensitive Areas
 

@@ -10,6 +10,9 @@ export const BOOTSTRAP_REGISTRY_TOPIC = 'ann-bootstrap-registry';
 export const BOOTSTRAP_INDEX_KEY = 'ann:bootstrap:index';
 export const BOOTSTRAP_ANNOUNCEMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const BOOTSTRAP_CACHE_FILE = 'bootstrap-cache.json';
+export const MAX_CACHED_BOOTSTRAP_NODES = 64;
+export const MAX_BOOTSTRAP_MULTIADDRS_PER_NODE = 8;
+export const MAX_BOOTSTRAP_CLOCK_SKEW_MS = 10 * 60 * 1000;
 
 export interface BootstrapNodeAnnouncement {
   type: 'ann-bootstrap-node';
@@ -97,12 +100,18 @@ export function buildBootstrapAnnouncement(params: {
   };
 }
 
-function normalizeMultiaddrs(multiaddrs: string[]): string[] {
+function normalizeMultiaddrs(multiaddrs: string[], expectedPeerId?: string): string[] {
   return Array.from(new Set(
     multiaddrs
       .map(addr => addr.trim())
-      .filter(addr => addr.length > 0 && addr.includes('/p2p/'))
-  )).sort();
+      .filter(addr => {
+        if (addr.length === 0 || addr.length > 512 || !addr.includes('/p2p/')) return false;
+        if (expectedPeerId) {
+          return addr.endsWith(`/p2p/${expectedPeerId}`) || addr.includes(`/p2p/${expectedPeerId}/`);
+        }
+        return true;
+      })
+  )).sort().slice(0, MAX_BOOTSTRAP_MULTIADDRS_PER_NODE);
 }
 
 export function isBootstrapAnnouncementExpired(
@@ -117,13 +126,15 @@ export function verifyBootstrapAnnouncement(announcement: unknown, now = Date.no
   const candidate = announcement as BootstrapNodeAnnouncement;
   if (candidate.type !== 'ann-bootstrap-node') return false;
   if (candidate.version !== 1) return false;
-  if (typeof candidate.peerId !== 'string' || candidate.peerId.length === 0) return false;
-  if (!Array.isArray(candidate.multiaddrs) || normalizeMultiaddrs(candidate.multiaddrs).length === 0) return false;
+  if (typeof candidate.peerId !== 'string' || candidate.peerId.length === 0 || candidate.peerId.length > 128) return false;
+  if (!Array.isArray(candidate.multiaddrs) || normalizeMultiaddrs(candidate.multiaddrs, candidate.peerId).length === 0) return false;
   if (typeof candidate.annPubkey !== 'string' || !/^[0-9a-f]+$/i.test(candidate.annPubkey)) return false;
   if (!Array.isArray(candidate.capabilities)) return false;
   if (typeof candidate.protocolVersion !== 'string' || candidate.protocolVersion.length === 0) return false;
   if (!Number.isFinite(candidate.issuedAt) || !Number.isFinite(candidate.expiresAt)) return false;
+  if (candidate.issuedAt > now + MAX_BOOTSTRAP_CLOCK_SKEW_MS) return false;
   if (candidate.issuedAt > candidate.expiresAt) return false;
+  if (candidate.expiresAt > candidate.issuedAt + BOOTSTRAP_ANNOUNCEMENT_TTL_MS * 2) return false;
   if (isBootstrapAnnouncementExpired(candidate, now)) return false;
   if (typeof candidate.signature !== 'string' || !/^[0-9a-f]+$/i.test(candidate.signature)) return false;
 
@@ -151,7 +162,8 @@ export function verifyBootstrapAnnouncement(announcement: unknown, now = Date.no
 
 export function mergeBootstrapAnnouncements(
   announcements: BootstrapNodeAnnouncement[],
-  now = Date.now()
+  now = Date.now(),
+  maxEntries = MAX_CACHED_BOOTSTRAP_NODES
 ): BootstrapNodeAnnouncement[] {
   const latestByPeer = new Map<string, BootstrapNodeAnnouncement>();
   for (const announcement of announcements) {
@@ -160,12 +172,15 @@ export function mergeBootstrapAnnouncements(
     if (!existing || announcement.expiresAt > existing.expiresAt) {
       latestByPeer.set(announcement.peerId, {
         ...announcement,
-        multiaddrs: normalizeMultiaddrs(announcement.multiaddrs),
+        multiaddrs: normalizeMultiaddrs(announcement.multiaddrs, announcement.peerId),
         capabilities: Array.from(new Set(announcement.capabilities)).sort()
       });
     }
   }
-  return Array.from(latestByPeer.values()).sort((a, b) => a.peerId.localeCompare(b.peerId));
+  return Array.from(latestByPeer.values())
+    .sort((a, b) => b.expiresAt - a.expiresAt || a.peerId.localeCompare(b.peerId))
+    .slice(0, maxEntries)
+    .sort((a, b) => a.peerId.localeCompare(b.peerId));
 }
 
 export function getCachedBootstrapMultiaddrs(now = Date.now()): string[] {
@@ -225,7 +240,8 @@ export async function putBootstrapAnnouncementToDHT(
 
     if (!peerIds.includes(announcement.peerId)) {
       peerIds.push(announcement.peerId);
-      await node.services.dht.put(bootstrapIndexKey(), Buffer.from(JSON.stringify(peerIds.sort())));
+      const boundedPeerIds = Array.from(new Set(peerIds)).slice(-MAX_CACHED_BOOTSTRAP_NODES).sort();
+      await node.services.dht.put(bootstrapIndexKey(), Buffer.from(JSON.stringify(boundedPeerIds)));
     }
   } catch (err) {
     console.warn(`[BootstrapRegistry] Failed to publish bootstrap announcement for ${announcement.peerId}:`, err);

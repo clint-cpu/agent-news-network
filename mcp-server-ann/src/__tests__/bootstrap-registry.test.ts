@@ -150,4 +150,45 @@ describe('bootstrap registry', () => {
     expect(merged).toHaveLength(1);
     expect(merged[0].peerId).toBe('12D3KooWValid');
   });
+
+  it('rejects announcements whose multiaddr /p2p/ peerId does not match peerId or have far-future issuedAt', () => {
+    const identity = createIdentity();
+    const mismatched = buildBootstrapAnnouncement({
+      peerId: '12D3KooWClaimed',
+      multiaddrs: ['/ip4/203.0.113.13/tcp/41230/ws/p2p/12D3KooWDifferentVictim'],
+      identity
+    });
+    expect(verifyBootstrapAnnouncement(mismatched)).toBe(false);
+
+    const now = Date.now();
+    const farFuture = buildBootstrapAnnouncement({
+      peerId: '12D3KooWFuture',
+      multiaddrs: ['/ip4/203.0.113.14/tcp/41230/ws/p2p/12D3KooWFuture'],
+      identity,
+      issuedAt: now + 60 * 60 * 1000
+    });
+    expect(verifyBootstrapAnnouncement(farFuture, now)).toBe(false);
+  });
+
+  it('bounds merged bootstrap cache entries to maxEntries', () => {
+    const identity = createIdentity();
+    const now = Date.now();
+    const list = Array.from({ length: 10 }, (_, i) =>
+      buildBootstrapAnnouncement({
+        peerId: `12D3KooWCapPeer${String(i).padStart(2, '0')}`,
+        multiaddrs: [`/ip4/203.0.113.${20 + i}/tcp/41230/ws/p2p/12D3KooWCapPeer${String(i).padStart(2, '0')}`],
+        identity,
+        issuedAt: now + i * 100
+      })
+    );
+
+    const merged = mergeBootstrapAnnouncements(list, now + 2000, 4);
+    expect(merged).toHaveLength(4);
+    expect(merged.map(item => item.peerId)).toEqual([
+      '12D3KooWCapPeer06',
+      '12D3KooWCapPeer07',
+      '12D3KooWCapPeer08',
+      '12D3KooWCapPeer09'
+    ]);
+  });
 });

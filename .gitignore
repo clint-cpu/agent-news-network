@@ -13,6 +13,9 @@ yarn-error.log*
 
 # Build and test output
 coverage/
+mcp-server-ann/dist/
+mcp-server-ann/README.md
+mcp-server-ann/LICENSE
 dist/__tests__/
 **/dist/__tests__/
 docs/demo/out/
@@ -67,3 +70,4 @@ PRODUCT.md
 ann-hyperframes/
 docs/demo/
 output/
+videos/

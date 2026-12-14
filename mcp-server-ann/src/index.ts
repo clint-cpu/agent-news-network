@@ -621,12 +621,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                         for (let i = 0; i < Math.min(vec.length, queryVector.length); i++) {
                             dotProduct += vec[i] * queryVector[i];
                         }
-                        let repW = typeof item._rep_weight === 'number' ? item._rep_weight : 0.8;
+                        let repW = 0.5;
                         if (typeof item.author_pubkey === 'string') {
                             const ledger = await getReputation(p2pNode, item.author_pubkey);
-                            if (ledger.event_count > 0) {
-                                repW = reputationWeight(ledger);
-                            }
+                            repW = reputationWeight(ledger);
                         }
                         remoteResults.push({ ...item, raw_similarity: dotProduct, _rep_weight: repW, score: dotProduct * repW, _source: 'dht' });
                     })

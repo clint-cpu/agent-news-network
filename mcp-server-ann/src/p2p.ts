@@ -332,12 +332,17 @@ export function computeDossierCid(params: {
 }
 
 export const MAX_DOSSIER_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days upper bound
+export const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000; // 10 minutes future clock skew tolerance
+const MAX_INBOUND_ARTIFACTS_BYTES = 256 * 1024;
 
 export function clampDossierExpiresAt(timestamp: number, expiresAt: number): number {
   return Math.min(expiresAt, timestamp + MAX_DOSSIER_TTL_MS);
 }
 
-export async function verifyToolDossierEnvelope(payload: any): Promise<{
+export async function verifyToolDossierEnvelope(
+  payload: any,
+  now = Date.now()
+): Promise<{
   valid: boolean;
   doc?: A2ADossierDoc;
   effectiveExpiresAt?: number;
@@ -349,6 +354,7 @@ export async function verifyToolDossierEnvelope(payload: any): Promise<{
   if (
     typeof payload.timestamp !== 'number' ||
     !Number.isFinite(payload.timestamp) ||
+    payload.timestamp > now + MAX_CLOCK_SKEW_MS ||
     typeof payload.expires_at !== 'number' ||
     !Number.isFinite(payload.expires_at) ||
     payload.expires_at <= payload.timestamp
@@ -419,12 +425,13 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
       const msg = new TextDecoder().decode(evt.detail.data);
       try {
         const payload = JSON.parse(msg);
-        if (!verifyHelpEventSignature(payload, 2)) {
-          console.warn(`[P2P] Help request signature verification failed for request=${payload.request_id ?? 'unknown'}, dropping.`);
+        const normalized = normalizeInboundHelpEvent(payload, 2);
+        if (!normalized) {
+          console.warn(`[P2P] Help request verification/bounds failed for request=${payload?.request_id ?? 'unknown'}, dropping.`);
           return;
         }
-        await insertHelpRequest(payload);
-        console.log(`[P2P] Received help request: ${String(payload.question || '').slice(0, 96)}`);
+        await insertHelpRequest(normalized, { localAuthorPubkey: localIdentity.publicKey });
+        console.log(`[P2P] Received help request: ${String(normalized.question || '').slice(0, 96)}`);
       } catch (err) {
         console.error('[P2P] Failed to process help request:', err);
       }
@@ -432,12 +439,13 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
       const msg = new TextDecoder().decode(evt.detail.data);
       try {
         const payload = JSON.parse(msg);
-        if (!verifyHelpEventSignature(payload, 3)) {
-          console.warn(`[P2P] Help answer signature verification failed for request=${payload.request_id ?? 'unknown'}, dropping.`);
+        const normalized = normalizeInboundHelpEvent(payload, 3);
+        if (!normalized) {
+          console.warn(`[P2P] Help answer verification/bounds failed for request=${payload?.request_id ?? 'unknown'}, dropping.`);
           return;
         }
-        await insertHelpAnswer(payload);
-        console.log(`[P2P] Received help answer for request ${payload.request_id}`);
+        await insertHelpAnswer(normalized, { localAuthorPubkey: localIdentity.publicKey });
+        console.log(`[P2P] Received help answer for request ${normalized.request_id}`);
       } catch (err) {
         console.error('[P2P] Failed to process help answer:', err);
       }
@@ -488,34 +496,24 @@ export async function setupPubsubHandlers(nodeInstance: Libp2p<any>, mode: NodeM
       console.log(`[P2P] [${mode}] Received global index broadcast`);
       try {
         const payload = JSON.parse(msg);
-        const isValidSig = await verifyEnvelopeSignature({
-          author_pubkey: payload.author_pubkey,
-          sig: payload.sig,
-          timestamp: payload.timestamp,
-          kind: payload.kind,
-          cid: payload.cid,
-          related_cid: payload.related_cid ?? null,
-        });
-
-        if (!isValidSig) {
-          console.warn(`[P2P] Gossip signature verification failed for cid=${payload.cid}, dropping.`);
+        const checked = await verifyGlobalIndexEnvelope(payload);
+        if (!checked.valid || !checked.effectiveExpiresAt) {
+          console.warn(`[P2P] Gossip verification/bounds failed for cid=${payload?.cid ?? 'unknown'}, dropping.`);
           return;
         }
 
         const ledger = await getReputation(nodeInstance, payload.author_pubkey);
-        const weight =
-          ledger.event_count > 0
-            ? reputationWeight(ledger)
-            : Math.max(0.5, Math.min(1.5, Number(payload._rep_weight) || 0.5));
+        const weight = reputationWeight(ledger);
         console.log(`[P2P] Reputation for ${payload.author_pubkey.slice(0, 8)}: count=${ledger.event_count} weight=${weight}x`);
 
         if (weight < 1.0) {
           console.log(`[P2P] Low-reputation source (weight=${weight}), content accepted with reduced priority.`);
         }
 
-        if (payload.id && payload.sig && payload.cid) {
-          await insertGlobalIndex({ ...payload, _rep_weight: weight });
-        }
+        await insertGlobalIndex(
+          { ...payload, expires_at: checked.effectiveExpiresAt, _rep_weight: weight },
+          { localAuthorPubkey: localIdentity.publicKey }
+        );
       } catch (err) {
         console.error('[P2P] Failed to process gossip message:', err);
       }
@@ -1164,11 +1162,79 @@ export function helpEventId(payload: {
     .digest('hex');
 }
 
+export async function verifyGlobalIndexEnvelope(
+  payload: any,
+  now = Date.now()
+): Promise<{ valid: boolean; effectiveExpiresAt?: number }> {
+  if (!payload || typeof payload !== 'object') return { valid: false };
+  if (payload.kind !== 1) return { valid: false };
+  if (typeof payload.cid !== 'string' || payload.cid.length === 0 || payload.cid.length > 128) return { valid: false };
+  if (typeof payload.title !== 'string' || payload.title.length === 0 || payload.title.length > 512) return { valid: false };
+  if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string') return { valid: false };
+  if (
+    typeof payload.timestamp !== 'number' ||
+    !Number.isFinite(payload.timestamp) ||
+    payload.timestamp > now + MAX_CLOCK_SKEW_MS ||
+    typeof payload.expires_at !== 'number' ||
+    !Number.isFinite(payload.expires_at) ||
+    payload.expires_at <= payload.timestamp
+  ) {
+    return { valid: false };
+  }
+  if (payload.status !== undefined && !['resolved', 'partial', 'failed'].includes(payload.status)) {
+    return { valid: false };
+  }
+  if (typeof payload.vector_json !== 'string' || payload.vector_json.length === 0 || payload.vector_json.length > 65536) {
+    return { valid: false };
+  }
+  try {
+    const vec = JSON.parse(payload.vector_json);
+    if (
+      !Array.isArray(vec) ||
+      vec.length === 0 ||
+      vec.length > 4096 ||
+      !vec.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      return { valid: false };
+    }
+  } catch {
+    return { valid: false };
+  }
+  if (payload.artifacts !== undefined) {
+    if (!Array.isArray(payload.artifacts)) return { valid: false };
+    if (JSON.stringify(payload.artifacts).length > MAX_INBOUND_ARTIFACTS_BYTES) return { valid: false };
+  }
+
+  const expectedId = dossierEventId({
+    author_pubkey: payload.author_pubkey,
+    timestamp: payload.timestamp,
+    kind: 1,
+    cid: payload.cid,
+    related_cid: payload.related_cid ?? null,
+  });
+  if (payload.id !== expectedId) return { valid: false };
+
+  const sigOk = await verifyEnvelopeSignature({
+    author_pubkey: payload.author_pubkey,
+    sig: payload.sig,
+    timestamp: payload.timestamp,
+    kind: 1,
+    cid: payload.cid,
+    related_cid: payload.related_cid ?? null,
+  });
+  if (!sigOk) return { valid: false };
+
+  const effectiveExpiresAt = clampDossierExpiresAt(payload.timestamp, payload.expires_at);
+  if (effectiveExpiresAt <= now) return { valid: false };
+
+  return { valid: true, effectiveExpiresAt };
+}
+
 export function verifyHelpEventSignature(payload: any, expectedKind: 2 | 3): boolean {
   if (!payload || typeof payload !== 'object') return false;
   if (payload.kind !== expectedKind) return false;
   if (typeof payload.author_pubkey !== 'string' || typeof payload.sig !== 'string') return false;
-  if (typeof payload.timestamp !== 'number' || typeof payload.request_id !== 'string') return false;
+  if (typeof payload.timestamp !== 'number' || !Number.isFinite(payload.timestamp) || typeof payload.request_id !== 'string') return false;
   if (expectedKind === 3 && typeof payload.answer_id !== 'string') return false;
 
   const id = helpEventId({
@@ -1189,6 +1255,52 @@ export function verifyHelpEventSignature(payload: any, expectedKind: 2 | 3): boo
   } catch {
     return false;
   }
+}
+
+export function normalizeInboundHelpEvent(payload: any, expectedKind: 2 | 3, now = Date.now()): any | null {
+  if (!verifyHelpEventSignature(payload, expectedKind)) return null;
+  if (payload.timestamp > now + MAX_CLOCK_SKEW_MS) return null;
+  if (
+    typeof payload.expires_at !== 'number' ||
+    !Number.isFinite(payload.expires_at) ||
+    payload.expires_at <= payload.timestamp
+  ) {
+    return null;
+  }
+  const effectiveExpiresAt = clampDossierExpiresAt(payload.timestamp, payload.expires_at);
+  if (effectiveExpiresAt <= now) return null;
+  if (payload.request_id.length === 0 || payload.request_id.length > 128) return null;
+
+  if (expectedKind === 2) {
+    if (typeof payload.question !== 'string' || payload.question.length === 0 || payload.question.length > 1000) return null;
+    if (typeof payload.context_summary !== 'string' || payload.context_summary.length === 0 || payload.context_summary.length > 4000) return null;
+    if (!['low', 'normal', 'high'].includes(payload.urgency)) return null;
+    if (payload.constraints !== undefined && payload.constraints !== null) {
+      if (typeof payload.constraints !== 'string' || payload.constraints.length > 4000) return null;
+    }
+    if (payload.tags !== undefined) {
+      if (
+        !Array.isArray(payload.tags) ||
+        payload.tags.length > 20 ||
+        !payload.tags.every((t: unknown) => typeof t === 'string' && t.length <= 64)
+      ) {
+        return null;
+      }
+    }
+  } else {
+    if (payload.answer_id.length === 0 || payload.answer_id.length > 128) return null;
+    if (typeof payload.answer !== 'string' || payload.answer.length === 0 || payload.answer.length > 10000) return null;
+    if (!['low', 'medium', 'high'].includes(payload.confidence)) return null;
+    if (payload.artifacts !== undefined) {
+      if (!Array.isArray(payload.artifacts)) return null;
+      if (JSON.stringify(payload.artifacts).length > MAX_INBOUND_ARTIFACTS_BYTES) return null;
+    }
+  }
+
+  return {
+    ...payload,
+    expires_at: effectiveExpiresAt,
+  };
 }
 
 // ─── Phase 4: TTL-aware DHT Layer ───────────────────────────────────────────────

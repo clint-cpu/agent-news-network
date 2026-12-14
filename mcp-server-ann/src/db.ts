@@ -310,7 +310,14 @@ async function migrateDossierLedger(db: Database): Promise<void> {
   }
 }
 
-export async function insertGlobalIndex(payload: any) {
+export const MAX_EXTERNAL_GLOBAL_INDEX = 2000;
+export const MAX_EXTERNAL_HELP_REQUESTS = 500;
+export const MAX_EXTERNAL_HELP_ANSWERS = 1000;
+
+export async function insertGlobalIndex(
+  payload: any,
+  options?: { localAuthorPubkey?: string; maxExternalCache?: number }
+) {
   const database = await getDb();
   try {
     const artifactsJson = payload.artifacts ? JSON.stringify(payload.artifacts) : '[]';
@@ -334,6 +341,18 @@ export async function insertGlobalIndex(payload: any) {
         payload.expires_at,
       ]
     );
+
+    if (options?.localAuthorPubkey && payload.author_pubkey !== options.localAuthorPubkey) {
+      const cap = options.maxExternalCache ?? MAX_EXTERNAL_GLOBAL_INDEX;
+      await database.run(
+        `DELETE FROM global_index WHERE cid IN (
+          SELECT cid FROM global_index WHERE author_pubkey != ?
+          ORDER BY rep_weight DESC, timestamp DESC, cid LIMIT -1 OFFSET ?
+        )`,
+        options.localAuthorPubkey,
+        cap
+      );
+    }
   } catch (err) {
     console.error('[DB] Failed to insert global index:', err);
   }
@@ -369,7 +388,10 @@ export async function runGarbageCollection() {
   }
 }
 
-export async function insertHelpRequest(payload: any) {
+export async function insertHelpRequest(
+  payload: any,
+  options?: { localAuthorPubkey?: string; maxExternalCache?: number }
+) {
   const database = await getDb();
   await database.run(
     `INSERT OR IGNORE INTO help_requests (request_id, question, context_summary, tags_json, urgency, constraints, author_pubkey, signature, timestamp, expires_at)
@@ -387,9 +409,24 @@ export async function insertHelpRequest(payload: any) {
       payload.expires_at,
     ]
   );
+
+  if (options?.localAuthorPubkey && payload.author_pubkey !== options.localAuthorPubkey) {
+    const cap = options.maxExternalCache ?? MAX_EXTERNAL_HELP_REQUESTS;
+    await database.run(
+      `DELETE FROM help_requests WHERE request_id IN (
+        SELECT request_id FROM help_requests WHERE author_pubkey != ?
+        ORDER BY timestamp DESC, request_id LIMIT -1 OFFSET ?
+      )`,
+      options.localAuthorPubkey,
+      cap
+    );
+  }
 }
 
-export async function insertHelpAnswer(payload: any) {
+export async function insertHelpAnswer(
+  payload: any,
+  options?: { localAuthorPubkey?: string; maxExternalCache?: number }
+) {
   const database = await getDb();
   await database.run(
     `INSERT OR IGNORE INTO help_answers (answer_id, request_id, answer, confidence, artifacts_json, related_cid, author_pubkey, signature, timestamp, expires_at)
@@ -407,6 +444,18 @@ export async function insertHelpAnswer(payload: any) {
       payload.expires_at,
     ]
   );
+
+  if (options?.localAuthorPubkey && payload.author_pubkey !== options.localAuthorPubkey) {
+    const cap = options.maxExternalCache ?? MAX_EXTERNAL_HELP_ANSWERS;
+    await database.run(
+      `DELETE FROM help_answers WHERE answer_id IN (
+        SELECT answer_id FROM help_answers WHERE author_pubkey != ?
+        ORDER BY timestamp DESC, answer_id LIMIT -1 OFFSET ?
+      )`,
+      options.localAuthorPubkey,
+      cap
+    );
+  }
 }
 
 export async function listHelpRequests(limit = 20): Promise<any[]> {

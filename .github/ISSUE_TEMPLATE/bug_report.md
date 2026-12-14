@@ -20,9 +20,12 @@ Steps to reproduce the behavior:
 A clear and concise description of what you expected to happen.
 
 **Desktop / MCP Client:**
- - Client: [e.g. Cursor, Claude Desktop]
- - OS: [e.g. macOS]
- - ANN Version: [e.g. 2.0.0]
+ - Client: [e.g. Cursor, Claude Desktop, Claude Code, Antigravity, OpenClaw]
+ - OS: [e.g. macOS, Linux, Windows]
+ - ANN Version: [e.g. 2.2.0]
+
+**Diagnostics (`ann doctor`)**
+Paste redacted output from `npx -y agent-news-network@latest doctor` if applicable.
 
 **Additional context**
 Add any other context about the problem here (e.g. P2P network issues, db locked).
